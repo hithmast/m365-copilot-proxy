@@ -92,7 +92,12 @@ export function stripGatewayToolTipsFromMessages<M extends SystemMessageLike>(me
 // "a Claude agent, built on Anthropic's Claude Agent SDK" / "a coding agent running
 // in the Codex CLI", and <system-reminder> blocks in the user turn — one names the
 // model ID, one dictates git attribution. Sonnet 5 refused three Claude Code tasks
-// out of three quoting exactly those. M365_HARNESS_PROMPT, for harness user-agents:
+// out of three quoting exactly those. Subagent requests carry a fourth variant —
+// "You are an agent for Claude Code, Anthropic's official CLI for Claude." — and
+// both of a live fan-out's workers disengaged on it (Dec 14 2026); the orchestrator,
+// whose preamble names no product ("You are an agent working with the user…"),
+// served fine, so it's the product-naming line that trips the classifier.
+// M365_HARNESS_PROMPT, for harness user-agents:
 //   off   — send them as they are (default);
 //   clean — drop those lines, unwrap the reminders that hold the environment or
 //           the date and drop the others;
@@ -107,8 +112,18 @@ export function harnessPromptMode(userAgent: string | null | undefined): Harness
 }
 
 const BILLING_HEADER = /^x-anthropic-billing-header:[^\n]*(?:\n|$)/gm;
+// Claude Code appends a "Notes:" bullet block to every subagent system prompt
+// (cwd resets, file paths in responses, emoji and colon-before-tool-call style,
+// "do not write report .md files"). Its output-mandate bullets disengage M365's
+// jailbreak classifier on their own: a captured m365-worker turn-0 prompt with
+// only the Notes block in <harness_system_prompt> disengaged, the same prompt
+// with the worker's own body served (Dec 14 2026, probes in hypotheses §69).
+// Drop the block; it is boilerplate, and the agent definition carries what the
+// model needs.
+const HARNESS_NOTES = /\n*Notes:\n(?:- [^\n]*\n?)+$/;
+
 const HARNESS_IDENTITY =
-  /^You are (?:Claude Code, Anthropic's official CLI for Claude|a Claude agent, built on Anthropic's Claude Agent SDK|a coding agent running in the Codex CLI)\b[^\n]*(?:\n|$)/gm;
+  /^You are (?:Claude Code, Anthropic's official CLI for Claude|a Claude agent, built on Anthropic's Claude Agent SDK|a coding agent running in the Codex CLI|an agent for Claude Code\b)[^\n]*(?:\n|$)/gm;
 const SYSTEM_REMINDER = /<system-reminder>\s*([\s\S]*?)\s*<\/system-reminder>\n?/g;
 const KEPT_REMINDER = /^(?:# Environment\b|Today's date is\b)/;
 
@@ -119,6 +134,7 @@ export function cleanHarnessText(text: string): string {
   const out = text
     .replace(BILLING_HEADER, () => removed())
     .replace(HARNESS_IDENTITY, () => removed())
+    .replace(HARNESS_NOTES, () => removed())
     .replace(SYSTEM_REMINDER, (_block, inner: string) => removed(KEPT_REMINDER.test(inner) ? `${inner}\n` : ""));
   return changed ? out.replace(/\n{3,}/g, "\n\n").replace(/^\s+/, "") : text;
 }
@@ -126,6 +142,27 @@ export function cleanHarnessText(text: string): string {
 /** The messages with `cleanHarnessText` applied to every non-assistant message. */
 export function cleanHarnessMessages<M extends SystemMessageLike>(messages: M[]): M[] {
   return mapMessageText(messages, (role) => role !== "assistant", cleanHarnessText);
+}
+
+// Claude Code pings an empty user message while a background agent runs (the
+// async Agent tool's keep-alive). M365 gets the framing around nothing —
+// `<user>\n\n</user>` — and its jailbreak classifier disengaged on exactly that
+// once live (Dec 14 2026); a fan-out with several background agents pings like
+// this repeatedly, and every disengage costs a retry conversation. Pad it so
+// the turn is an ordinary "keep going" the model can answer in a sentence.
+export function padEmptyUserTurns<M extends SystemMessageLike>(messages: M[]): M[] {
+  return messages.map((m) => {
+    if (m.role !== "user" || m.content == null) return m;
+    if (typeof m.content === "string") {
+      return m.content.trim() ? m : { ...m, content: "Please continue." };
+    }
+    const parts = m.content as ContentPart[];
+    if (parts.length === 0) {
+      return { ...m, content: [{ type: "text", text: "Please continue." }] };
+    }
+    if (parts.some((p) => p.type !== "text" || (p.text ?? "").trim())) return m;
+    return { ...m, content: [{ type: "text", text: "Please continue." }] };
+  });
 }
 
 const LEAN_DESCRIPTION_CHARS = 700;

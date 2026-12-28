@@ -44,8 +44,30 @@ export const HEALTH_PAYLOAD = { status: "ok" } as const;
 // cap generation far below what a coding turn needs. Advertise a roomy 1M window +
 // 1M output (in line with modern large-context models) so nothing client-side clips.
 // Override via env.
-const CONTEXT_WINDOW_TOKENS = Number(process.env.M365_CONTEXT_WINDOW) || 1_000_000;
-const MAX_OUTPUT_TOKENS = Number(process.env.M365_MAX_OUTPUT_TOKENS) || 1_000_000;
+// Read per call, like enabledBackends(): the envs apply without a restart and
+// tests can vary them.
+const contextWindowTokens = () => Number(process.env.M365_CONTEXT_WINDOW) || 1_000_000;
+const maxOutputTokens = () => Number(process.env.M365_MAX_OUTPUT_TOKENS) || 1_000_000;
+
+// History-keeping windows for Chat models, per family (hypotheses §47): M365
+// holds a Chat conversation server-side and summarizes or drops older turns
+// before the client reaches the model's hard window — GPT-6.x reads ~272k tokens
+// in a turn and summarizes beyond ~252k; the Claude models read ~2M characters
+// and keep ~1.6M. setup.md's harness guidance compacts at 225k (GPT-6.x) and
+// 450k (Claude) estimated tokens, so a harness compacts BEFORE history is lost
+// instead of after. These are history-keeping numbers, deliberately smaller than
+// the one-turn capacity the suffixed IDs advertise (`claude-sonnet-5(chat)_640k`).
+// Families never measured keep the roomy M365_CONTEXT_WINDOW default — no
+// evidence to shrink them.
+const CHAT_HISTORY_WINDOWS: ReadonlyArray<{ match: RegExp; window: number }> = [
+  { match: /^gpt-6-think-deeper$/, window: 80_000 }, // its own measured window (§47)
+  { match: /^gpt-6/, window: 225_000 },
+  { match: /^claude/, window: 450_000 },
+];
+
+function chatHistoryWindow(model: string): number | undefined {
+  return CHAT_HISTORY_WINDOWS.find((w) => w.match.test(model))?.window;
+}
 
 /** Build the OpenAI-compatible `GET /v1/models` payload: every Chat model ID, as
  *  before, then one ID per model on each enabled backend (M365_BACKENDS), named
@@ -68,15 +90,15 @@ export async function buildModelsPayload() {
     context_window: window,
     max_context_length: window,
     max_input_tokens: window,
-    max_output_tokens: MAX_OUTPUT_TOKENS,
+    max_output_tokens: maxOutputTokens(),
     ...extra,
   });
   return {
     object: "list",
     data: [
-      ...getAvailableModels().map((id) => entry(id, CONTEXT_WINDOW_TOKENS)),
+      ...getAvailableModels().map((id) => entry(id, chatHistoryWindow(id) ?? contextWindowTokens())),
       ...listModelEntries(backends, catalog).map((m) =>
-        entry(formatModelId(m), m.window ?? CONTEXT_WINDOW_TOKENS, {
+        entry(formatModelId(m), m.window ?? contextWindowTokens(), {
           x_m365_backend: m.backend,
           x_m365_model: m.base,
           x_m365_uses_credits: m.credits,

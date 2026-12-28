@@ -214,3 +214,16 @@ export {
   type BudgetDecision,
   type AwaitTurnBudgetOptions,
 } from "./turn-budget.js";
+export {
+  startThrottleQueue,
+  stopThrottleQueue,
+  recordThrottle as recordThrottleHold,
+  isThrottled,
+  queueRequest,
+  markAttempted,
+  getReadyRequests,
+  getQueueStatus,
+  clearQueue,
+  type QueuedRequest,
+  type QueueState,
+} from "./throttle-queue.js";

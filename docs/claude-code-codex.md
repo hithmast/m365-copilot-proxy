@@ -251,6 +251,14 @@ settings ([hypotheses §41](hypotheses.md)):
   and date reminders are kept as plain text. `lean` also cuts each tool description to ~700
   characters, so Bash keeps its Git Bash line and loses the git and PR protocol. Claude Code's first
   turn goes from 17.2k to 5.1k characters.
+- **Subagents need two more strips (hypotheses §69).** Claude Code's subagent system prompts carry a
+  fourth identity line — "You are an agent for Claude Code, Anthropic's official CLI for Claude." —
+  and a trailing `Notes:` bullet block whose output-mandate bullets disengage the jailbreak classifier
+  on their own; both live fan-outs' first workers refused on them while the orchestrator served.
+  `clean`/`lean` now drop both. While background agents run, Claude Code also pings an empty user
+  message; the proxy pads it to "Please continue." (the empty `<user>\n\n</user>` turn disengaged
+  once). The prompt-filter retry waits 15 s (`M365_RETRY_GRACE_MS`) before re-opening a conversation,
+  because a fan-out's burst of fresh conversations flags the ones opened inside it.
 - **Smaller fixes from the live runs (any client).** A sub-1000 value for a parameter the tool's
   schema documents in milliseconds is read as seconds: GPT-5.6 wrote `Bash` `timeout: 30`, Claude Code
   backgrounded every command after 1 s, and `claude -p` never exited. M365's canned

@@ -2,6 +2,7 @@ import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { createLogger, fileLoggingEnabled, LOG_PATH } from "./log.js";
+import { clearQueue } from "./throttle-queue.js";
 
 const log = createLogger("turn-budget");
 
@@ -327,6 +328,7 @@ export function resetTurnBudget(): void {
   grants.length = 0;
   logCache.clear();
   line.length = 0;
+  clearQueue();
 }
 
 const abortableSleep = (ms: number, signal?: AbortSignal) => new Promise<void>((res, rej) => {

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Launch Claude Code on the M365 Copilot models.
+#
+# Chain: claude ──► copilot-api (4141) ──► m365-proxy (4143) ──► M365 Copilot
+# Settings come from m365-claude.json next to this script (model, base URL,
+# subagent model, nonessential-traffic switches). The stack is started if it
+# isn't running; logs land in ~/.local/state/m365-proxy/.
+#
+# Extra arguments are passed through to claude, e.g.:
+#   claude-m365 -p "Say hello from the shell." --allowedTools "Bash(echo hi)"
+#   claude-m365 --model m365/gpt-6.1-sol
+#
+# Inside the session, /model switches models:
+#   opus   -> m365/claude-opus-4.8   (unmetered premium Opus)
+#   sonnet -> m365/claude-sonnet-5   (default, unmetered)
+#   haiku  -> m365/claude-sonnet     (Sonnet 4.6, included scenario, background calls)
+# "Custom model" in the picker takes any other id from `curl -s
+# http://127.0.0.1:4143/v1/models` as m365/<id>. claude-opus (5.5) and
+# claude-sonnet-5.5 spend small daily budgets shared with Copilot Chat.
+set -euo pipefail
+
+# Resolve symlinks (the command is linked into ~/.local/bin), so REPO is the
+# checkout this script lives in, not the bin directory.
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
+  SELF="$(readlink "$SELF")"
+  [[ $SELF != /* ]] && SELF="$DIR/$SELF"
+done
+REPO="$(cd -P "$(dirname "$SELF")" && pwd)"
+LOG_DIR="${M365_LOG_DIR:-$HOME/.local/state/m365-proxy}"
+mkdir -p "$LOG_DIR"
+
+proxy_up() { curl -sf http://127.0.0.1:4143/health >/dev/null 2>&1; }
+api_up()   { curl -sf http://127.0.0.1:4141/v1/models >/dev/null 2>&1; }
+
+if ! proxy_up || ! api_up; then
+  echo "starting m365 stack (proxy 4143 + copilot-api 4141); logs: $LOG_DIR" >&2
+  nohup "$REPO/run-m365-stack.sh" >>"$LOG_DIR/stack.log" 2>&1 &
+fi
+
+for _ in $(seq 1 60); do
+  proxy_up && api_up && break
+  sleep 1
+done
+
+if ! proxy_up; then
+  echo "m365-proxy did not come up on 4143; see $LOG_DIR/proxy.log" >&2
+  exit 1
+fi
+if ! api_up; then
+  echo "copilot-api did not come up on 4141; see $LOG_DIR/copilot-api.log" >&2
+  exit 1
+fi
+
+# Lean toolset: the full 27-tool set (~90k chars of definitions) trips M365's
+# disengagement filter; these 5 keep headroom. Agent enables subagent fan-out
+# (~/.claude/agents/m365-worker.md and m365-scout.md): workers run
+# m365/claude-sonnet-5, scouts m365/claude-sonnet. The proxy serves ONE tool
+# call per turn, so several Agent launches in one message are serialized by
+# design; set M365_ALLOW_MULTI_TOOL=1 on the stack for true parallel launches.
+exec claude --settings "$REPO/m365-claude.json" --tools "Agent,Bash,Read,Edit,Write" "$@"

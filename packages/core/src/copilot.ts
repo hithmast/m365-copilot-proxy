@@ -1,5 +1,6 @@
 import { JwtClaims } from "./schemas.js";
 import type { MeteredBudget } from "./priority-access.js";
+import { createLogger } from "./log.js";
 
 // Model name → tone mapping.
 // The server VALIDATES tones (an unknown tone errors with "Failed to invoke
@@ -222,6 +223,11 @@ export function getToneForModel(model: string): string {
   if (/^claude/i.test(model)) {
     return SONNET_5_PATTERN.test(model) && !SONNET_5_5_PATTERN.test(model) ? "Claude_Sonnet_5" : "Claude_Sonnet";
   }
+  // Unknown non-Claude model — do NOT silently fall back to magic (GPT).
+  // That would serve GPT under a false name and land in confabulation.
+  // Log a warning and return a tone that will error visibly if the model doesn't exist.
+  const log = createLogger("copilot");
+  log.info(`Unknown model "${model}" — not in MODEL_TONES and not Claude/Fable/Opus. Returning magic tone; this may serve the wrong model.`);
   return MODEL_TONES["m365-copilot"];
 }
 

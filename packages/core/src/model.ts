@@ -212,21 +212,43 @@ export class ModelSession implements TurnSession {
     try {
       return await this.copilotSession.chat(token, text, model, signal, turnOpts);
     } catch (err: any) {
-      // Session might be stale — reconnect with same IDs
+      // Session might be stale — reconnect with same IDs, with bounded retries
+      // and exponential backoff so a flaky connection doesn't burn quota on
+      // repeated instant failures.
       log.info("Session error, reconnecting:", err.message);
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      if (/EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH/.test(String(err?.message))) {
+      const isNetworkError = /EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH/.test(String(err?.message));
+      if (isNetworkError) {
         await reconnectDelay(signal);
       }
-      // The reconnect is one more upstream turn, so it waits on the budget too:
-      // otherwise it skips the wait and its recordTurn takes the grant of a turn
-      // another request was let through for (#77). A token held through a long
-      // wait may be near its end, so fetch it again.
-      if ((await waitForBudget()).waitedMs > 0) token = await this.resolveToken();
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      this.copilotSession = this.createCopilotSession(agentForTurn);
-      this.currentAgentId = agentForTurn;
-      return await this.copilotSession.chat(token, text, model, signal, turnOpts);
+
+      const MAX_RECONNECT_ATTEMPTS = 3;
+      const BASE_BACKOFF_MS = 2000;
+      let lastErr = err;
+      for (let attempt = 0; attempt < MAX_RECONNECT_ATTEMPTS; attempt++) {
+        if (!isNetworkError && attempt > 0) break; // non-network errors: one reconnect only
+        // The reconnect is one more upstream turn, so it waits on the budget too:
+        // otherwise it skips the wait and its recordTurn takes the grant of a turn
+        // another request was let through for (#77). A token held through a long
+        // wait may be near its end, so fetch it again.
+        if ((await waitForBudget()).waitedMs > 0) token = await this.resolveToken();
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        this.copilotSession = this.createCopilotSession(agentForTurn);
+        this.currentAgentId = agentForTurn;
+        try {
+          return await this.copilotSession.chat(token, text, model, signal, turnOpts);
+        } catch (retryErr: any) {
+          lastErr = retryErr;
+          if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+          const isNetErr = /EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH/.test(String(retryErr?.message));
+          if (!isNetErr) throw retryErr;
+          // Exponential backoff before next attempt (network errors only)
+          const backoff = BASE_BACKOFF_MS * Math.pow(2, attempt);
+          log.info(`Reconnect attempt ${attempt + 1}/${MAX_RECONNECT_ATTEMPTS} failed, retrying in ${backoff}ms`);
+          await new Promise((r) => setTimeout(r, backoff));
+        }
+      }
+      throw lastErr;
     }
   }
 

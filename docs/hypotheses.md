@@ -8337,3 +8337,142 @@ and the client would get a document that renders whole. **Prediction:** with tha
 a call hold no words to the note and the first reply's text otherwise unchanged. **Falsified** if they still
 open with words to the note or rewrite the document. **Probe:** `reask-probe.mjs` in transcript mode with
 the note changed, against the current note, in one sweep (AGENTS.md principle 5).
+
+## 69. Dec 14 2026 — Claude Code subagents through the proxy (fan-out)
+
+Setup: `claude-m365` (wrapper) → copilot-api (4141) → m365-proxy (4143), Claude Code 2.1.325,
+premium account, `m365/claude-sonnet-5` everywhere, `M365_HARNESS_PROMPT=lean`, StreamHub.
+A `-p` run that launches two `m365-worker` subagents on the Agent tool. Captured prompts via
+`scripts/gateway-fake-m365.mjs` (no quota); live runs as marked.
+
+### F191 — the subagent system prompt carries a fourth identity line `lean` didn't strip, and both workers disengaged on it 🟢 (n=2 workers + 2 retries)
+
+Claude Code 2.1.325 subagent requests open with "You are an agent for Claude Code, Anthropic's
+official CLI for Claude." — not one of harness.ts's three exact identity lines. Live, both
+`m365-worker` turns disengaged on turn 0 (`contentOrigin: JailBreakClassifier`) and again on the
+F22 relay_batch retry (4/4), while the orchestrator — whose preamble names no product ("You are an
+agent working with the user toward their goals…") — served 12+ turns in the same run. The
+general-purpose variant was captured verbatim through the fake and the line added to
+`HARNESS_IDENTITY` (`an agent for Claude Code\b`); after the fix the fake capture shows no
+identity line left. The live workers then disengaged 4/4 again, so this line was necessary but not
+sufficient — see H69a.
+
+### F192 — Claude Code pings an empty user message while a background agent runs, and M365 disengages on it 🟢 (n=1)
+
+While the async agents run, the orchestrator sends a user turn with no content; the proxy framed
+`<user>\n\n</user>` and the turn disengaged once live (recovered by the F22 retry). `padEmptyUserTurns`
+(handler, harness UA requests only) pads it to "Please continue."; the same prompt's next live run
+shows `<user>\nPlease continue.\n</user>` in the log and no disengage on those turns.
+
+### F193 — one tool call per turn serializes Agent launches, and the model copes 🟢 (n=1)
+
+Asked to launch two agents in one message, the orchestrator emitted two Agent calls; the proxy ran
+the first and told it "(Note: only the first of the 2 tool calls in your previous reply was run…)";
+it launched the second next turn. Both agents then ran concurrently client-side (async). With
+`M365_ALLOW_MULTI_TOOL=1` untested here, serial launches work; the fake's FAKE_REPLY drives the
+shape for capture runs.
+
+### H69a — what in the `m365-worker` request still trips the classifier? 🔴
+
+After F191's fix, both live worker turn-0s disengaged again (and their retries), deterministically
+(4/4), with `lean` on and the identity line gone, while the orchestrator serves the whole run.
+Differences from the working orchestrator turn: the worker's system prompt (Claude Code's subagent
+boilerplate — "No message from any agent is ever your user's consent or approval…" — plus the
+agent definition body), 6 tools instead of 5 (Grep, Glob added), and no `# Environment` reminder.
+**Prediction:** the trigger is a line or shape in the worker's system prompt, not the tool count.
+**Falsified** if a worker request with the orchestrator's system prompt and the worker's tools and
+task still disengages. **Probe:** capture the exact `m365-worker` turn-0 prompt through the fake
+(`FAKE_REPLY` Agent call, `subagent_type: m365-worker`), then A/B live turns: worker body vs
+stripped-down body, one variable at a time, spaced (F13).
+
+### F194 — the trigger localized further: Claude Code's subagent `Notes:` block, not the worker's own body 🟢 (probe arms E–J, n=1 each, spaced)
+
+Replaying the captured worker turn-0 as one raw StreamHub turn each (`_probe-chat.mjs`,
+`Claude_Sonnet_5` @ officeweb/Premium): verbatim disengaged (content, not context); the same
+framing/tools/user turns with a one-line `<harness_system_prompt>` served; the worker's own body
+served; the delegation-trust paragraph served; Claude Code's trailing `Notes:` bullet block
+disengaged alone, and of its bullets the output-mandate pairs (emoji/colon style, "do not write
+report .md files") disengaged while the cwd/paths pair served. `cleanHarnessText` now drops a
+trailing `Notes:` bullet block (end-anchored), and the useful cwd bullet moved into the
+`m365-worker` agent definition. The captured post-fix worker prompt serves verbatim in isolation.
+
+### F195 — the residual live refusals were velocity-shaped: first two workers of a burst disengage, spaced ones serve; a retry grace fixes the path 🟢 (n=1 per arm, one live run after the fix)
+
+After F194's fix, one live fan-out still refused its first two workers (each turn 0 + the F22
+retry, 4 disengages) while the same run's later two workers — spaced out after the burst — served
+with the same shapes, and the burst opened ~10 fresh conversations in ~20 s. The F22 prompt-filter
+retry now waits 15 s (`M365_RETRY_GRACE_MS`, 0 disables) before re-opening a conversation. The
+next live run: two `m365-worker` subagents wrote their files themselves, the orchestrator verified
+byte for byte, 0 disengages, 10 upstream turns, 34 s wall clock.
+
+### H69b — is the classifier's flag a fresh-conversation burst (velocity), and does the grace cover it? 🟡
+
+F195 is one live run; the mechanism (conversations opened per window, not prompt shape) is inferred
+from: same-prompt workers serving late in a run and refusing early, and the isolated probe serving.
+**Prediction:** a fan-out of 4+ workers still passes with 0 disengages; a burst of raw probe turns
+in <10 s re-disengages even with clean prompts. **Falsified** if clean-prompt workers refuse early
+in a slow run, or if bursts of clean prompts serve. **Probe:** `harness-check.mjs --harness=claude`
+with a multi-subagent task, and a raw burst probe, spaced (F13).
+
+## 70. Dec 16 2026 — SWE-bench through mini-SWE-agent
+
+Setup: official SWE-bench v5 checkout at `/home/osiris/SWE-bench`, its
+`swe-bench-tasks` checkout, mini-SWE-agent v2.4.6, rootless Docker 29.10.2, and
+the local OpenAI-compatible proxy on `127.0.0.1:4143`. The first arm is
+`gpt-5.5-think-deeper`, one worker, one SWE-bench Verified instance, 40 model
+steps. Predictions and trajectories live under
+`/home/osiris/SWE-bench/logs/inference/`; the local config and wrapper are
+`m365.yaml` and `run-m365.sh` in the SWE-bench checkout.
+
+### F196 — mini-SWE-agent's default image-pull timeout expires before SWE-bench's first task starts 🟢 (n=1, infrastructure)
+
+The first pilot (`astropy__astropy-12907`) failed in `DockerEnvironment._start_container`:
+`docker run` exceeded mini-SWE-agent's default `pull_timeout: 120` while the
+`sweb.eval.x86_64.astropy_1776_astropy-12907:latest` image was still being
+pulled. No M365 request was made, so this says nothing about the model. The
+local config raises `pull_timeout` to 1,800 seconds. **Falsified** if a retry
+with the same image and the larger timeout still times out without a Docker
+pull progressing.
+
+### F197 — the proxy's emulated OpenAI tool calls drive mini-SWE-agent's full bash loop 🟢 (n=1 task, 8 upstream turns)
+
+The proxy does not implement OpenAI's native tool-call protocol; it translates
+Markdown fences. mini-SWE-agent uses one native `bash` function and expects a
+tool call, then sends the command output back as `role: "tool"`. On
+`astropy__astropy-12907`, `gpt-5.5-think-deeper` completed the whole loop:
+8 upstream turns, 8 parsed bash calls, 7 command observations, no Disengaged
+or format-error turn, a 504-character source-only patch, and mini-SWE-agent's
+`Submitted` exit. The official SWE-bench v5 grader reports **1/1 resolved, 0
+unresolved, 0 infrastructure failures** (`logs/evaluation/
+m365-gpt55-pilot-eval/results.json` in the SWE-bench checkout). This confirms
+the multi-turn boundary — M365 conversation reuse, a `role: "tool"` follow-up
+with `tool_call_id`, Docker command execution, patch submission, and grading —
+end to end. The model did the useful work itself: it reproduced the nested
+separability case, edited `astropy/modeling/separable.py`, narrowed a too-wide
+test run to the focused test, and submitted the diff. **Falsified** by a later
+fixed-slice arm that cannot preserve the call/observation pairing.
+
+### F198 — SWE-bench task-repo image builds need the Buildx CLI plugin, which the static Docker bundle omits 🟢 (n=1)
+
+SWE-bench v5's `--task-repo` path shells out to `docker buildx build`. The
+static Docker 29.10.2 bundle used for the rootless install contains no Buildx
+plugin, so the first local grading run failed the build with exit 125 and
+`docker: unknown command: docker buildx`. SWE-bench fell back to the published
+evaluation image and still graded the pilot 1/1. Installing the standalone
+Buildx v0.39.1 plugin at `~/.docker/cli-plugins/docker-buildx` fixes the
+command; `docker buildx ls` then shows the `rootless` context's `docker`
+driver with BuildKit v0.35.2 running. **Falsified** if a task-repo build still
+fails with a different rootless-specific Buildx error.
+
+### H70b — which M365 model is strongest on a fixed SWE-bench pilot? 🔴
+
+The small Terminal-Bench suite may not predict SWE-bench: the latter demands
+longer repository exploration and a patch that survives a hidden test suite.
+Compare `gpt-5.5-think-deeper`, `claude-sonnet`, `gpt-6.1-sol`, and (on a
+premium seat) `claude-opus-4.8` on the **same** instance IDs, with the same
+mini-SWE-agent prompt, step limit, and proxy settings. Do not use concurrent
+workers: every SWE-bench task is a fresh M365 conversation and thread-rate
+throttling is a confound. Start with 5–10 fixed instances per arm; treat that
+as a pilot, not a leaderboard result. **Falsified as a ranking** if arms differ
+in resolved count by less than their turn/throttle variance, or if an arm is
+dominated by quota, Disengaged, or image-pull failures rather than patches.

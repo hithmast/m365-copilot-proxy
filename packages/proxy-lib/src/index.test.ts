@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { createApp } from "./index.js";
+import { describe, it, expect, afterEach } from "vitest";
+import { createApp, buildModelsPayload } from "./index.js";
 
 // This whole suite hits real M365 (auth, WS, agent creation, ~600-msg quota),
 // so it has to be opt-in. Without the guard, `pnpm test` waits 2 min for an
@@ -50,6 +50,46 @@ function chatRequest(messages: Array<{ role: string; content?: string; tool_call
     }),
   });
 }
+
+// Pure: the Chat backend skips the runtime-catalog fetch, so no network.
+describe("GET /v1/models payload (pure)", () => {
+  afterEach(() => {
+    delete process.env.M365_BACKENDS;
+    delete process.env.M365_CONTEXT_WINDOW;
+  });
+
+  it("advertises history-keeping windows for Chat models, per family (§47)", async () => {
+    process.env.M365_BACKENDS = "chat";
+    const payload = await buildModelsPayload();
+    const byId = Object.fromEntries(payload.data.map((m) => [m.id, m.context_window]));
+    // Measured families compact before M365 summarizes or drops turns.
+    expect(byId["claude-sonnet-5"]).toBe(450_000);
+    expect(byId["claude-sonnet-4.5"]).toBe(450_000); // alias follows the family
+    expect(byId["claude-opus-4.8"]).toBe(450_000);
+    expect(byId["gpt-6.1-sol"]).toBe(225_000);
+    expect(byId["gpt-6-think-deeper"]).toBe(80_000);
+    // Unmeasured families keep the roomy default.
+    expect(byId["gpt-5.5"]).toBe(1_000_000);
+    expect(byId["m365-copilot"]).toBe(1_000_000);
+  });
+
+  it("keeps the suffixed Chat IDs on their measured one-turn windows", async () => {
+    process.env.M365_BACKENDS = "chat";
+    const payload = await buildModelsPayload();
+    const byId = Object.fromEntries(payload.data.map((m) => [m.id, m.context_window]));
+    expect(byId["claude-sonnet-5(chat)_640k"]).toBe(640_000);
+    expect(byId["gpt-6.1-sol(chat)_272k"]).toBe(272_000);
+  });
+
+  it("M365_CONTEXT_WINDOW still overrides the unmeasured fallback", async () => {
+    process.env.M365_BACKENDS = "chat";
+    process.env.M365_CONTEXT_WINDOW = "500000";
+    const payload = await buildModelsPayload();
+    const byId = Object.fromEntries(payload.data.map((m) => [m.id, m.context_window]));
+    expect(byId["gpt-5.5"]).toBe(500_000); // unmeasured family
+    expect(byId["claude-sonnet-5"]).toBe(450_000); // measured family wins
+  });
+});
 
 describe.skipIf(!LIVE)("proxy-lib e2e with tools (live)", () => {
   const app = createApp();

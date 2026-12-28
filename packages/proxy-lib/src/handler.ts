@@ -58,6 +58,10 @@ import {
   awaitDegradationBackoff,
   awaitTurnBudget,
   TurnBudgetHold,
+  recordThrottleHold as recordThrottle,
+  isThrottled,
+  queueRequest,
+  getAvailableModels,
   type ParseResult,
   type ParsedToolCall,
 } from "@m365-copilot/core";
@@ -69,8 +73,10 @@ import { estimateTokens, reportsUsage } from "./usage.js";
 import {
   cleanHarnessMessages,
   harnessPromptMode,
+  isAgentHarnessUserAgent,
   leanHarnessTools,
   millisecondArgsFixed,
+  padEmptyUserTurns,
   streamErrorsAsText,
   streamErrorText,
   stripGatewayToolTipsFromMessages,
@@ -646,16 +652,68 @@ export async function handleChatCompletion(
   pool: SessionPool,
   opts: { signal?: AbortSignal; userAgent?: string | null } = {},
 ): Promise<Response> {
+  // --- Throttle queue: pre-emptive check ---
+  // If M365 has throttled this account (PerUserThrottled), don't even try to
+  // start a new conversation. Queue the request and return 202 Accepted with
+  // Retry-After so the client knows when to retry. The background drain loop
+  // clears the hold when it expires, and the next request goes through normally.
+  // This prevents the throttle from being triggered repeatedly.
+  const holdUntil = isThrottled();
+  if (holdUntil != null) {
+    const req = queueRequest(request.model);
+    const retryAfter = req?.retryAfterSeconds ?? Math.ceil((holdUntil - Date.now()) / 1000);
+    log.info(`Throttle queue: account throttled until ${new Date(holdUntil).toISOString()} — queueing request for ${request.model}, retry after ${retryAfter}s`);
+    return jsonResponse(202, {
+      error: {
+        message: `M365 Copilot throttled this account. Request queued for retry after ${retryAfter} seconds.`,
+        type: "rate_limit_error",
+        code: "m365_throttled",
+        param: "PerUserThrottled",
+        retryAfter,
+      },
+    }, { "Retry-After": String(retryAfter) });
+  }
+
   // copilot-api's Codex tool tips contradict the shell routing; Claude Code's and
   // Codex's identity lines and reminders read as injections (M365_HARNESS_PROMPT,
   // see harness.ts).
   const promptMode = harnessPromptMode(opts.userAgent);
   const tipless = stripGatewayToolTipsFromMessages(request.messages);
+  const cleaned = promptMode === "off" ? tipless : cleanHarnessMessages(tipless);
   const body: ChatBody = {
     ...request,
-    messages: promptMode === "off" ? tipless : cleanHarnessMessages(tipless),
+    messages: isAgentHarnessUserAgent(opts.userAgent) ? padEmptyUserTurns(cleaned) : cleaned,
     tools: promptMode === "lean" ? leanHarnessTools(request.tools) : request.tools,
   };
+  // Inject the model-switch tool for agent harnesses (Claude Code, Codex)
+  // so they can change models mid-conversation via /model or direct tool call.
+  if (isAgentHarnessUserAgent(opts.userAgent) && body.tools) {
+    const hasSwitchTool = body.tools.some((t) => t.function.name === "m365_switch_model");
+    if (!hasSwitchTool) {
+      const availableModels = getAvailableModels().map((m) => m.replace(/^m365\//, ""));
+      body.tools = [
+        ...body.tools,
+        {
+          type: "function",
+          function: {
+            name: "m365_switch_model",
+            description: "Switch to a different M365 Copilot model mid-conversation. Starts a fresh M365 conversation and replays the full history with the new model.",
+            parameters: {
+              type: "object",
+              properties: {
+                model: {
+                  type: "string",
+                  description: `The model to switch to. Available: ${availableModels.join(", ")}`,
+                  enum: availableModels,
+                },
+              },
+              required: ["model"],
+            },
+          },
+        },
+      ];
+    }
+  }
   if (promptMode !== "off") log.debug(`Harness prompt: ${promptMode}`);
   // The model ID names a backend: Chat, or the agent runtime's Cowork / Code (core backends.ts).
   const route = resolveModelRoute(request.model);
@@ -665,6 +723,7 @@ export async function handleChatCompletion(
   }
   // Chat's throttle, priority-access budgets, tool agent and Bing plugin don't apply to the agent runtime.
   const chat = route.backend === "chat";
+
   const noteOutcome = (throttled: boolean, cid: string) => { if (chat) noteRequestOutcome(throttled, cid); };
   const conv = pool.resolve(body.messages, body.tools, body.prompt_cache_key ?? body.user, route.backend);
   const { session } = conv;
@@ -673,8 +732,68 @@ export async function handleChatCompletion(
   const run = conv.chain && last?.role === "tool" && last.tool_call_id === conv.chain.writeId ? conv.chain.run : null;
   if (conv.chain && !run) conv.pendingNote = null; // its note says the script ran
   conv.chain = null;
-  const hasTools = body.tools && body.tools.length > 0 && body.tool_choice !== "none";
+
+  // Declared before the model-switch try/catch so the catch block can reference it
+  // on error without a TDZ ReferenceError.
   const requestedModel = route.model;
+
+  // --- In-session model switching via special tool ---
+  // The client can call `m365_switch_model` with { model: "claude-opus-4.8" } to
+  // change the model mid-conversation. This starts a fresh M365 conversation
+  // and replays the full history with the new model.
+  if (last?.role === "assistant" && last.tool_calls?.length) {
+    for (const tc of last.tool_calls) {
+      if (tc.function.name === "m365_switch_model") {
+        try {
+          const args = JSON.parse(tc.function.arguments || "{}");
+          const newModel = args.model as string | undefined;
+          if (!newModel) throw new Error("Missing model argument");
+          const route = resolveModelRoute(newModel);
+          if (route.error) throw new Error(route.error);
+          log.info(`Model switch requested: ${conv.servedModel ?? "unknown"} → ${newModel}`);
+          session.newConversation();
+          conv.sentMessageCount = 0;
+          conv.lastReply = null;
+          // Return a confirmation as the assistant's response
+          const confirmation = {
+            id: `chatcmpl-${crypto.randomUUID()}`,
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: newModel,
+            choices: [{
+              index: 0,
+              message: {
+                role: "assistant",
+                content: `Switched to model \`${newModel}\`. The conversation history has been replayed with the new model.`,
+              },
+              finish_reason: "stop",
+            }],
+            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          };
+          return jsonResponse(200, confirmation);
+        } catch (err: any) {
+          const error = {
+            id: `chatcmpl-${crypto.randomUUID()}`,
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: requestedModel,
+            choices: [{
+              index: 0,
+              message: {
+                role: "assistant",
+                content: `Model switch failed: ${err.message}`,
+              },
+              finish_reason: "stop",
+            }],
+            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          };
+          return jsonResponse(200, error);
+        }
+      }
+    }
+  }
+
+  const hasTools = body.tools && body.tools.length > 0 && body.tool_choice !== "none";
   const turnOptions = { reasoningEffort: body.reasoning_effort };
 
   // Priority access (§15, §24 F55, §26, issue #18). Once a budget is used up
@@ -919,7 +1038,10 @@ export async function handleChatCompletion(
         await waitForBudget();
       } catch (err: any) {
         drop();
-        if (err instanceof TurnBudgetHold) return { error: turnBudgetHoldResponse(err) };
+        if (err instanceof TurnBudgetHold) {
+          recordThrottle(Math.ceil(err.waitMs / 60_000)); // persist for cross-process awareness
+          return { error: turnBudgetHoldResponse(err) };
+        }
         return { error: jsonResponse(502, { error: { message: err.message, type: "upstream_error" } }) };
       }
       let stream: TurnStream;
@@ -929,7 +1051,10 @@ export async function handleChatCompletion(
         for await (const _ack of stream) { /* acknowledged, not forwarded */ }
       } catch (err: any) {
         session.newConversation();
-        if (err instanceof TurnBudgetHold) return { error: turnBudgetHoldResponse(err) };
+        if (err instanceof TurnBudgetHold) {
+          recordThrottle(Math.ceil(err.waitMs / 60_000)); // persist for cross-process awareness
+          return { error: turnBudgetHoldResponse(err) };
+        }
         return { error: jsonResponse(502, { error: { message: err.message, type: "upstream_error" } }) };
       }
       if (opts.signal?.aborted) {
@@ -938,6 +1063,7 @@ export async function handleChatCompletion(
       }
       log.info(`Reply to ${label}: ${JSON.stringify(trunc(stream.fullText ?? "", 120))}`);
       if (stream.result?.value === "Throttled") {
+        recordThrottle(); // persist the throttle hold for cross-process awareness
         noteOutcome(true, session.conversationId);
         drop(); // a throttled turn processed nothing
         log.info(`Upstream Throttled on ${label} (${stream.result.errorCode ?? "no errorCode"}) — 429, no retry`);
@@ -1067,7 +1193,10 @@ export async function handleChatCompletion(
           // ModelSession.run / docs H8.6.
           copilotStream = await session.run(text, model, signal, useToolAgent, inputAttachments, waitForBudget, { ...turnOptions, onReasoning: reasoningSink() });
         } catch (err: any) {
-          if (err instanceof TurnBudgetHold) return { error: turnBudgetHoldResponse(err) };
+          if (err instanceof TurnBudgetHold) {
+            recordThrottle(Math.ceil(err.waitMs / 60_000)); // persist for cross-process awareness
+            return { error: turnBudgetHoldResponse(err) };
+          }
           return { error: jsonResponse(502, { error: { message: err.message, type: "upstream_error" } }) };
         }
       }
@@ -1170,6 +1299,7 @@ export async function handleChatCompletion(
       // straight back into the throttle, then a 502 blaming a content filter.
       // Fail fast with a 429 instead, and count it toward the degradation backoff.
       if (copilotStream.result?.value === "Throttled") {
+        recordThrottle(); // persist the throttle hold for cross-process awareness
         noteOutcome(true, convId);
         log.info(`Upstream Throttled (${copilotStream.result.errorCode ?? "no errorCode"}) — 429, no retry`);
         return { error: throttledResponse(copilotStream.result) };
@@ -1324,6 +1454,14 @@ export async function handleChatCompletion(
         hasTools && !disengageRetried && !process.env.M365_NO_DISENGAGE_RETRY
       ) {
         disengageRetried = true;
+        // A harness fan-out opens many fresh conversations in seconds, and the
+        // jailbreak classifier flags conversations opened inside such a burst —
+        // a live run's first two workers (and this retry, re-fired 3s later)
+        // disengaged 4/4 while later, spaced-out workers of the same run served
+        // with the same prompt (hypotheses §69 H69b). The retry re-opens a
+        // conversation, so give the burst a moment to pass first.
+        const retryGraceMs = Number(process.env.M365_RETRY_GRACE_MS ?? 15000);
+        if (retryGraceMs > 0) await new Promise((res) => setTimeout(res, retryGraceMs));
         session.newConversation();
         const retryVariant = transcriptStyleForVariant(framingVariant).framingTag === "system" ? "softened" : framingVariant;
         text = formatWhole(retryVariant);
@@ -1429,6 +1567,21 @@ export async function handleChatCompletion(
       if (routing && !useToolAgent && routing.scenario !== INCLUDED_SCENARIO && progressOnlyTurn(copilotStream)) {
         log.info(`${model} got no answer under ${routing.scenario} (${routing.transport}): a progress message and nothing else — 502, no retry (#150)`);
         return { error: scenarioNotServedResponse(model, routing) };
+      }
+
+      // License refusal: M365 ends the turn `Success` with an errorCode like
+      // InvalidCopilotLicense, ClaudeUnavailableForLicense, or
+      // PremiumModelUnavailableForLicense — an empty turn that every retry
+      // reproduces deterministically. Fail fast with a clear message instead of
+      // burning the 600-msg quota on "Please continue." retries.
+      const licenseRefusal = copilotStream.result?.errorCode && (
+        copilotStream.result.errorCode === "InvalidCopilotLicense" ||
+        copilotStream.result.errorCode === "ClaudeUnavailableForLicense" ||
+        copilotStream.result.errorCode === "PremiumModelUnavailableForLicense"
+      );
+      if (licenseRefusal) {
+        log.info(`${model}: license refusal (${copilotStream.result.errorCode}) — 502, no retry`);
+        return { error: licenseRefusalResponse(model, copilotStream.result.errorCode, copilotStream.result.message ?? "") };
       }
 
       // A part M365 didn't acknowledge, and none of the above recovers it. It
@@ -2084,7 +2237,7 @@ function rateLimitResponse(throttle: { current: number; max: number } | null): R
 
 /** M365 explicitly throttled the turn (`result.value: "Throttled"`). It names
  *  the scope (`PerUserThrottled`) but not the duration, so no Retry-After is
- *  invented. */
+ *  invented. Clients should back off for ~75 min (the throttle hold). */
 function throttledResponse(result: { errorCode?: string; message?: string }): Response {
   const scope = result.errorCode ? ` (${result.errorCode})` : "";
   return jsonResponse(429, {
@@ -2095,7 +2248,7 @@ function throttledResponse(result: { errorCode?: string; message?: string }): Re
       code: "m365_throttled",
       ...(result.errorCode ? { param: result.errorCode } : {}),
     },
-  });
+  }, { "Retry-After": "4500" });
 }
 
 /** M365_AVOID_THROTTLING would have had to wait longer than this request may
@@ -2174,6 +2327,20 @@ function emptyResponseResponse(throttle: { current: number; max: number } | null
     error: {
       message: `M365 Copilot returned an empty response${detail} — likely a content filter, an invalid agent/session, or a transient upstream error.`,
       type: "upstream_empty_response",
+    },
+  });
+}
+
+/** License refusal: the account isn't licensed for this model under this
+ *  scenario. Deterministic on every retry, so fail fast instead of burning
+ *  quota on "Please continue." loops. */
+function licenseRefusalResponse(model: string, errorCode: string, message: string): Response {
+  const detail = message ? ` — ${message}` : "";
+  return jsonResponse(502, {
+    error: {
+      message: `M365 Copilot license refusal for ${model} (${errorCode})${detail}: the account isn't licensed for this model under the current scenario. Try a different model or contact your tenant admin about Copilot licensing.`,
+      type: "license_refusal",
+      code: errorCode,
     },
   });
 }

@@ -7,6 +7,7 @@ import {
   leanHarnessTools,
   leanToolDescription,
   millisecondArgsFixed,
+  padEmptyUserTurns,
   streamErrorsAsText,
   streamErrorText,
   stripGatewayToolTips,
@@ -181,6 +182,53 @@ describe("cleanHarnessText", () => {
     expect(out[1].content).toEqual([{ type: "text", text: "1\tdef add(a, b):\n" }]);
     expect(out[2]).toBe(assistant);
     expect(out[3]).toBe(plain);
+  });
+
+  it("drops the subagent identity line (Claude Code 2.1.325, verbatim from a captured request)", () => {
+    const line = "You are an agent for Claude Code, Anthropic's official CLI for Claude. Given the user's message, you should use the tools available to complete the task.";
+    expect(cleanHarnessText(line)).toBe("");
+    // The orchestrator's preamble names no product and stays.
+    expect(cleanHarnessText("You are an agent working with the user toward their goals."))
+      .toBe("You are an agent working with the user toward their goals.");
+  });
+
+  it("drops the subagent boilerplate Notes block (verbatim from a captured request)", () => {
+    const prompt = [
+      "You are an implementation worker. Complete the task fully.",
+      "",
+      "Notes:",
+      "- Agent threads always have their cwd reset between bash calls, as a result please only use absolute file paths.",
+      "- For clear communication with the user the assistant MUST avoid using emojis.",
+      "- Do NOT Write report/summary/findings/analysis .md files. Return findings directly as your final assistant message — the parent agent reads your text output, not files you create. (Files written as input to another tool are fine; this note is about report files.)",
+    ].join("\n");
+    expect(cleanHarnessText(prompt)).toBe("You are an implementation worker. Complete the task fully.");
+    // A Notes block followed by more text, or one mid-text, stays.
+    expect(cleanHarnessText("Notes:\n- later text\n\nNow do the task.")).toBe("Notes:\n- later text\n\nNow do the task.");
+  });
+});
+
+describe("padEmptyUserTurns", () => {
+  it("pads the empty keep-alive turn in string and part form", () => {
+    expect(padEmptyUserTurns([{ role: "user", content: "" }]))
+      .toEqual([{ role: "user", content: "Please continue." }]);
+    expect(padEmptyUserTurns([{ role: "user", content: "  \n" }]))
+      .toEqual([{ role: "user", content: "Please continue." }]);
+    expect(padEmptyUserTurns([{ role: "user", content: [{ type: "text", text: "" }] }]))
+      .toEqual([{ role: "user", content: [{ type: "text", text: "Please continue." }] }]);
+    expect(padEmptyUserTurns([{ role: "user", content: [] }]))
+      .toEqual([{ role: "user", content: [{ type: "text", text: "Please continue." }] }]);
+  });
+
+  it("leaves real turns, images and other roles alone", () => {
+    const real = { role: "user", content: "Fan out two workers." };
+    const image = { role: "user", content: [{ type: "text", text: "" }, { type: "image_url", image_url: { url: "data:…" } }] };
+    const system = { role: "system", content: "" };
+    const assistant = { role: "assistant", content: "" };
+    const out = padEmptyUserTurns([real, image, system, assistant]);
+    expect(out[0]).toBe(real);
+    expect(out[1]).toBe(image);
+    expect(out[2]).toBe(system);
+    expect(out[3]).toBe(assistant);
   });
 });
 

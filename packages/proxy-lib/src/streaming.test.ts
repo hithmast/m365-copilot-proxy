@@ -1,4 +1,8 @@
-import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach, beforeAll } from "vitest";
+
+// The prompt-filter retry waits before re-opening a conversation (H69b); the
+// scripted tests below assert on the retry itself, not on the wait.
+beforeAll(() => { process.env.M365_RETRY_GRACE_MS = "0"; });
 
 // Replace core's ModelSession with a scripted fake so we can exercise the handler's
 // streaming path with no auth/WebSocket. Everything else in core stays real.

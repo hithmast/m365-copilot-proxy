@@ -301,6 +301,52 @@ Sonnet 5.5, which has the same sandbox and a metered budget (80/day) — §26.
 
 ---
 
+## E-SWEBENCH — SWE-bench Verified through mini-SWE-agent (hypotheses §70)
+
+- **Hypothesis:** the proxy's emulated OpenAI tool calls can drive
+  mini-SWE-agent's native `bash` loop through real SWE-bench containers, and
+  different M365 models can be compared on fixed Verified instances.
+- **Prerequisites:** official SWE-bench v5 checkout, its `swe-bench-tasks`
+  checkout, Docker, and the local proxy. The local setup is:
+  `/home/osiris/SWE-bench/{m365.yaml,run-m365.sh,M365-SWEBENCH.md}`.
+- **Run (one instance first):**
+  ```sh
+  cd /home/osiris/SWE-bench
+  STEP_LIMIT=40 ./run-m365.sh \
+    --model gpt-5.5-think-deeper --dataset verified \
+    --run-id m365-gpt55-pilot --slice 0:1
+  ```
+  Grade the resulting patch:
+  ```sh
+  uv run swebench eval verified \
+    --predictions logs/inference/m365-gpt55-pilot/preds.json \
+    --run-id m365-gpt55-pilot-eval --workers 1 \
+    --task-repo ./swe-bench-tasks
+  ```
+- **Read:** `preds.json` has a non-empty `model_patch`; the trajectory has
+  `tool` observations and the expected submission command; the evaluator's
+  `results.json` says `resolved` or not. Record upstream turns, M365
+  throttle/quota failures, Disengaged turns, and patch/evaluation errors
+  separately from genuine unresolved patches.
+  `python3 analyze-m365-swebench.py logs/inference/<run-id>` prints the
+  per-instance turn, tool-call, observation, patch-size, and exit-status table.
+  The first pilot (`m365-gpt55-pilot`, `gpt-5.5-think-deeper`) used 8 upstream
+  turns on 1 instance and the official grader resolved 1/1.
+- **Docker prerequisite:** the rootless install needs the standalone Buildx
+  plugin for SWE-bench's `--task-repo` image builds:
+  `~/.docker/cli-plugins/docker-buildx`. Without it SWE-bench reports a build
+  failure and falls back to the published evaluation image.
+- **Comparison:** use the same instance slice for every model, `--workers 1`,
+  and a fresh `--run-id` per arm. Start with 5–10 instances per model; rotate
+  arm order and repeat close results because n=1 is noise. Never run arms
+  concurrently: each task opens a fresh M365 conversation and thread-rate
+  throttling confounds the comparison.
+- **Cost:** one fresh M365 thread per task and one upstream turn per agent
+  step; the first image pull can take several minutes (`environment.pull_timeout`
+  is raised to 1,800 seconds in the local config).
+
+---
+
 ## Adding an experiment
 
 1. State the hypothesis + falsification criterion in `hypotheses.md`.
