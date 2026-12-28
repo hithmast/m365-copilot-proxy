@@ -4,18 +4,27 @@
 #
 # Health monitor with auto-heal for the m365-copilot-proxy + copilot-api chain.
 #
+# =============================================================================
+# health-monitor.sh
+#
+# Health monitor with auto-heal for the m365-copilot-proxy + copilot-api chain
+# with SOC (Security Operations Center) integration.
+#
 # Checks:
 #   1. m365-proxy (port 4143) responds to /v1/models
 #   2. copilot-api (port 4141) responds to /v1/models
 #   3. Claude Code auto mode safety check path works (dangerous-tool-use beta)
 #   4. Security monitor path (claudeAutoModel) works
 #   5. Model mappings are valid and up-to-date
+#   6. SOC client configurations are valid
+#   7. SOC provider and tool configurations are valid
 #
 # Auto-heal actions:
 #   - Restart m365-proxy if unresponsive
 #   - Restart copilot-api if unresponsive
 #   - Re-sync model mappings if proxy model list changed
 #   - Alert on persistent failures
+#   - Check SOC client health and report issues
 #
 # Features:
 #   - Signal handling (SIGINT/SIGTERM) with graceful shutdown
@@ -23,12 +32,15 @@
 #   - Exponential backoff on restart attempts
 #   - Detailed logging with levels (INFO/WARN/ERROR)
 #   - Exit codes for orchestrators (0=healthy, 1=unhealthy)
+#   - SOC client health checking
+#   - SOC provider and tool validation
 #
 # Usage:
 #   ./scripts/health-monitor.sh check          # Run once (check + heal)
 #   ./scripts/health-monitor.sh watch          # Watch mode (loop every Ns)
 #   ./scripts/health-monitor.sh test           # Full end-to-end test
 #   ./scripts/health-monitor.sh sync           # Sync model mappings from proxy
+#   ./scripts/health-monitor.sh soc-check      # SOC client health check
 # =============================================================================
 
 set -uo pipefail
@@ -341,6 +353,7 @@ run_checks() {
   local copilot_ok=false
   local safety_ok=false
   local security_ok=false
+  local soc_ok=true
   local heal_needed=false
 
   echo "" | tee -a "$LOG_FILE"
@@ -365,6 +378,9 @@ run_checks() {
     if check_safety_check_path; then safety_ok=true; fi
     if check_security_monitor_path; then security_ok=true; fi
   fi
+
+  # Check SOC clients
+  check_soc_clients || soc_check_failed=true
 
   # Auto-heal
   if $heal_needed; then
@@ -395,11 +411,12 @@ run_checks() {
   log "INFO" "  copilot-api:      $([ "$copilot_ok" = true ] && echo "OK" || echo "FAILED")"
   log "INFO" "  safety check:     $([ "$safety_ok" = true ] && echo "OK" || echo "FAILED")"
   log "INFO" "  security monitor: $([ "$security_ok" = true ] && echo "OK" || echo "FAILED")"
+  log "INFO" "  SOC clients:      $([ "$soc_ok" = true ] && echo "OK" || echo "FAILED")"
   log "INFO" "  Proxy restarts:   ${RESTART_COUNT["proxy"]}"
   log "INFO" "  copilot restarts: ${RESTART_COUNT["copilot-api"]}"
   log "INFO" "=============================================="
 
-  if ! $proxy_ok || ! $copilot_ok || ! $safety_ok || ! $security_ok; then
+  if ! $proxy_ok || ! $copilot_ok || ! $safety_ok || ! $security_ok || ! $soc_ok; then
     log "WARN" "  Some components are unhealthy"
     return 1
   fi

@@ -1542,6 +1542,88 @@ pnpm run test:live    # Run live integration tests against M365
 - **M365 deletes `[word]:` from a reply's final text**, code blocks included, and not every time: `[regex]::Replace(` arrives as `:Replace(`, and a Python `def f(self) -> list[str]:` or `if row[col]:` loses the token and the line break after it. The proxy puts the text back from the streamed deltas where it has them; on Windows it asks for full dotted .NET type names (`[System.Text.RegularExpressions.Regex]::Replace`) and won't run a PowerShell command that still lost one. A short reply may come without deltas, so Python or JavaScript written that way can still arrive broken (usually as a syntax error the model then sees). See [hypotheses §40 F111](docs/hypotheses.md)
 - On the `chat` backend, a single reply is capped by M365 at roughly 11-12k characters; a longer file written in one go can end early (finish_reason `length` from 12,000 characters, `M365_OUTPUT_CHAR_CEILING`). pi 1.10 prints such an answer with "Response was truncated" on stderr, and `pi -p` exits 1, whether M365 cut the answer or not
 
+## SOC Operations (Security Operations Center)
+
+The proxy includes a full SOC (Security Operations Center) automation system for managing
+Copilot proxy deployments across multiple clients, teams, and security incidents.
+
+### SOC Components
+
+| Component | File | Purpose |
+|-----------|------|---------|
+| **Model Manager** | `scripts/soc-team-manager.js` | Multi-client tenant management, provider configuration, tool assignment |
+| **Auto-Pilot** | `scripts/soc-auto-pilot.js` | Continuous health monitoring, auto-heal, model testing, failure escalation |
+| **Fan-out System** | `scripts/soc-fanout.js` | Fan-out security analysis across multiple models/providers, consensus decisions |
+| **MCP Server** | `scripts/soc-mcp-server.js` | Model Context Protocol server for SOC tool access via AI agents |
+| **Incident Responder** | `scripts/soc-incident-responder.js` | Incident detection, classification, containment, eradication, recovery |
+| **Compliance Reporter** | `scripts/soc-compliance-reporter.js` | SOC2, ISO27001, HIPAA, GDPR, PCI-DSS compliance reporting |
+| **Changelog Manager** | `scripts/changelog.mjs` | Changelog management, release generation, validation |
+
+### Quick Commands
+
+```bash
+# SOC Management
+npm run soc:add-client <client-id> <client-name>        # Add a SOC client
+npm run soc:list-clients                                # List all SOC clients
+npm run soc:add-provider <client-id> <name> <type>      # Add a provider to a client
+npm run soc:list-providers <client-id>                  # List providers for a client
+npm run soc:add-tool <client-id> <name> <type>          # Add a tool to a client
+npm run soc:list-tools <client-id>                      # List tools for a client
+
+# SOC Monitoring
+npm run soc:health-check                                # Run health check on all clients
+npm run soc:health-check:watch                          # Continuous health monitoring
+npm run soc:auto-pilot                                  # Run auto-pilot cycle
+npm run soc:auto-pilot:watch                            # Continuous auto-pilot monitoring
+
+# SOC Incident Response
+npm run soc:incident-detect                             # Auto-detect incidents from logs
+npm run soc:incident-create <title> <description>       # Create a new incident
+npm run soc:incident-list                               # List all incidents
+npm run soc:incident-respond <id> <action>              # Respond to an incident
+
+# SOC Compliance
+npm run soc:compliance-report <framework>               # Generate compliance report
+npm run soc:compliance-list                             # List available frameworks
+
+# SOC Fan-out & MCP
+npm run soc:fan-out <type> <target>                     # Fan-out analysis to multiple providers
+npm run soc:consensus <type> <target>                   # Consensus-based safety analysis
+npm run soc:mcp-server                                  # Start MCP server for AI agent integration
+
+# Changelog
+npm run changelog:add <type> <scope> <description>      # Add a changelog entry
+npm run changelog:generate                              # Generate CHANGELOG.md
+npm run changelog:validate                              # Validate changelog entries
+npm run changelog:release <version>                     # Prepare a release
+```
+
+### Example SOC Workflow
+
+```bash
+# 1. Add a client for your SOC team
+npm run soc:add-client soc-001 "Acme Corp Security" --admin-email security@acme.com
+
+# 2. Add a proxy provider for that client
+npm run soc:add-provider soc-001 m365-proxy openai-compatible '{"baseUrl":"http://localhost:4143/v1","apiKey":"not-needed"}'
+
+# 3. Add tools available to that client
+npm run soc:add-tool soc-001 bash shell '{"command":"bash"}'
+npm run soc:add-tool soc-001 read file '{"tool":"read"}'
+
+# 4. Start health monitoring
+npm run soc:health-check:watch
+
+# 5. Detect incidents automatically
+npm run soc:incident-detect --client soc-001 --severity high
+
+# 6. Generate compliance report
+npm run soc:compliance-report soc2 --client soc-001 --period 2026-12-01:2026-12-31
+
+# 7. Use MCP server for AI agent integration
+npm run soc:mcp-server --port 3042 --client soc-001
+```
+
 ## License
 
 [MIT](LICENSE). Use at your own risk — this speaks to Microsoft's API with your own

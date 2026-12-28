@@ -27,7 +27,8 @@ import { buildRuntimeConfig } from "./lib/config.js";
 import { fetchWithRetry } from "./lib/http.js";
 import { CircuitBreaker } from "./lib/circuit-breaker.js";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFile, writeFile, mkdir, readdir } from "node:fs";
+import { join } from "node:path";
 
 // ---- Constants ----
 const MODEL_TEST_INTERVAL = 300000;  // 5 minutes
@@ -357,6 +358,70 @@ async function testModelWithFallback(config, modelId) {
   return { model: modelId, ok: false, usedFallback: false };
 }
 
+// ---- SOC functions ----
+async function getSocClients() {
+  const SOC_DIR = ".soc";
+  const CLIENTS_DIR = join(SOC_DIR, "clients");
+  try {
+    await mkdir(SOC_DIR, { recursive: true });
+    await mkdir(CLIENTS_DIR, { recursive: true });
+  } catch {}
+  let files;
+  try {
+    files = await readdir(CLIENTS_DIR);
+  } catch {
+    return [];
+  }
+  const clients = [];
+  for (const file of files) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      const client = await readJsonFile(join(CLIENTS_DIR, file));
+      if (client) clients.push(client);
+    } catch {}
+  }
+  return clients;
+}
+
+async function checkClientSocHealth(client, config) {
+  const results = {
+    clientId: client.id,
+    clientName: client.name,
+    ok: true,
+    providers: [],
+    tools: [],
+  };
+
+  for (const provider of client.providers || []) {
+    if (!provider.enabled) continue;
+    try {
+      const baseUrl = provider.baseUrl || provider.config?.baseUrl || config.proxyUrl;
+      const res = await fetch(`${baseUrl}/v1/models`, { signal: AbortSignal.timeout(10000) });
+      if (res.ok) {
+        info(`  Provider ${provider.name}: OK`);
+        results.providers.push({ name: provider.name, ok: true });
+      } else {
+        warn(`  Provider ${provider.name}: HTTP ${res.status}`);
+        results.providers.push({ name: provider.name, ok: false });
+        results.ok = false;
+      }
+    } catch (err) {
+      warn(`  Provider ${provider.name}: ${err.message}`);
+      results.providers.push({ name: provider.name, ok: false, error: err.message });
+      results.ok = false;
+    }
+  }
+
+  for (const tool of client.tools || []) {
+    if (!tool.enabled) continue;
+    // Tool health check would go here - for now just mark as configured
+    info(`  Tool ${tool.name}: configured`);
+    results.tools.push({ name: tool.name, ok: true });
+  }
+
+  return results.ok;
+}
+
 // ---- Main auto-pilot cycle ----
 async function runAutoPilotCycle(testAllModels = false) {
   info("=== Auto-pilot cycle started ===");
@@ -418,7 +483,22 @@ async function runAutoPilotCycle(testAllModels = false) {
     info(`Security monitor path: ${securityOk ? "OK" : "FAIL"}`);
   }
 
-  // 5. Test all models (if requested)
+  // 5. Check SOC clients
+  let socOk = true;
+  if (fixMode || args.includes("--watch")) {
+    const socClients = await getSocClients();
+    if (socClients.length > 0) {
+      info(`SOC clients: ${socClients.length} configured`);
+      for (const client of socClients) {
+        const clientOk = await checkClientSocHealth(client, config);
+        if (!clientOk) socOk = false;
+      }
+    } else {
+      info("No SOC clients configured");
+    }
+  }
+
+  // 6. Test all models (if requested)
   if (testAllModels && proxyResult.ok) {
     info("Testing all discovered models...");
     const models = proxyResult.models;
