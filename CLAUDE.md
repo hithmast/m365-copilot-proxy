@@ -102,6 +102,34 @@ Retired `*_quick` tones are re-pointed to `*_chat` equivalents per AGENTS.md.
 | `scripts/sync-models.js --write` | Sync model mappings from proxy |
 | `scripts/init-private-repo.sh` | Initialize new private repo |
 
+## Motion Skills
+
+Ten motion-graphics skills are bundled in `.skills/motion/`. Invoke them in Claude Code with `/skill motion/<name>`:
+
+| Skill | Description |
+|-------|-------------|
+| `motion/explainer-video` | Script, storyboard and render a narrated 30–90s short explainer video |
+| `motion/repo-launch-video` | A 15–30s launch video for a software project from its own repository |
+| `motion/chart-animation` | A CSV or numbers into a chart that moves, exact on every frame |
+| `motion/animated-infographic` | Stat cards, counters and infographic sequences |
+| `motion/talking-head-b-roll` | B-roll graphics over a talking-head recording, timed to the words |
+| `motion/remotion-video` | Programmatic video in React, rendered to MP4 |
+| `motion/javascript-animation` | Every frame drawn in JavaScript on a canvas, with code-made music |
+| `motion/lower-thirds` | Transparent lower thirds and stream overlays (WebM alpha, ProRes 4444) |
+| `motion/motion-art-direction` | Motion language, pacing and consistency for a whole piece |
+| `motion/animation-principles` | Easing and timing so motion feels natural, not robotic |
+
+### Usage
+
+```bash
+# In Claude Code:
+/skill motion/explainer-video "Make a 30-second explainer video about this project"
+
+/skill motion/repo-launch-video "Create a launch video for this repo from its README"
+
+/skill motion/chart-animation "Animate this CSV data as a chart"
+```
+
 ## License
 
 MIT License — see LICENSE file.

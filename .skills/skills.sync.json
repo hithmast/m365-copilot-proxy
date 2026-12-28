@@ -1,0 +1,16 @@
+{
+  "$comment": "Skills synced from iart-ai/motion-skills pack repos. Edit skills in their source repos; this file maps skill names to source repos for syncing.",
+  "syncedAt": "2026-12-28",
+  "skills": [
+    { "repo": "iart-ai/explainer-video-skills", "skill": "explainer-video" },
+    { "repo": "iart-ai/repo-launch-video-skills", "skill": "repo-launch-video" },
+    { "repo": "iart-ai/data-animation-skills", "skill": "chart-animation" },
+    { "repo": "iart-ai/data-animation-skills", "skill": "animated-infographic" },
+    { "repo": "iart-ai/talking-head-b-roll-skills", "skill": "talking-head-b-roll" },
+    { "repo": "iart-ai/remotion-video-skills", "skill": "remotion-video" },
+    { "repo": "iart-ai/javascript-animation-skills", "skill": "javascript-animation" },
+    { "repo": "iart-ai/lower-thirds-skills", "skill": "lower-thirds" },
+    { "repo": "iart-ai/motion-design-skills", "skill": "motion-art-direction" },
+    { "repo": "iart-ai/motion-design-skills", "skill": "animation-principles" }
+  ]
+}

@@ -21,7 +21,10 @@
     "pi": "bash scripts/pi-local.sh",
     "test": "pnpm test:unit",
     "test:unit": "pnpm build && npx vitest run",
-    "test:live": "pnpm build && M365_LIVE=1 npx vitest run"
+    "test:live": "pnpm build && M365_LIVE=1 npx vitest run",
+    "skills:list": "ls .skills/motion/ && cat .skills/skills.sync.json",
+    "skills:sync": "echo 'Skills synced from iart-ai/motion-skills pack repos. Edit skills in their source repos.' && cat .skills/skills.sync.json",
+    "skills:init": "echo 'Skills are installed in .skills/motion/. Use /skill motion/<name> in Claude Code to invoke.'"
   },
   "packageManager": "pnpm@10.32.1",
   "devDependencies": {
