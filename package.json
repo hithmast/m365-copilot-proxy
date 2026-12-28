@@ -1,8 +1,19 @@
 {
-  "name": "m365-copilot-proxy",
+  "name": "@hithmast/m365-copilot-proxy",
   "private": true,
   "license": "MIT",
   "type": "module",
+  "description": "M365 Copilot Proxy - OpenAI-compatible backend for Microsoft 365 Copilot with throttle queue, auto-heal, and dynamic model sync",
+  "version": "2.0.0-hithmast",
+  "author": "hithmast <aliemara175@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hithmast/m365-copilot-proxy.git"
+  },
+  "homepage": "https://github.com/hithmast/m365-copilot-proxy#readme",
+  "bugs": {
+    "url": "https://github.com/hithmast/m365-copilot-proxy/issues"
+  },
   "scripts": {
     "dev": "pnpm --filter @m365-copilot/proxy dev",
     "build": "pnpm -r build",

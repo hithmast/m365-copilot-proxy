@@ -36,7 +36,7 @@ step 3 and your Copilot models stay. Tested with 2.6.23 and 2.9.12.
 ## 2. Build and start the proxy
 
 ```sh
-git clone https://github.com/cramt/m365-copilot-proxy
+git clone https://github.com/hithmast/m365-copilot-proxy
 cd m365-copilot-proxy
 pnpm install
 pnpm build

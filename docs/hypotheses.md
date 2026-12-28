@@ -2415,7 +2415,7 @@ case. n here is only 2 — strong signal, not yet ship-grade.
 
 ### 12.13 — Tool-less requests silently execute in M365's sandbox and return a REAL transcript 🟢 (July 30 2026, third-party report)
 
-**Source:** [#4](https://github.com/cramt/m365-copilot-proxy/issues/4), @mahmoudsallem, native
+**Source:** [#4](https://github.com/hithmast/m365-copilot-proxy/issues/4), @mahmoudsallem, native
 Windows (`F:\opencode\copilot 365`). Asked the agent to create `notes.md`, got back what looks
 like a successful shell session — and no file on disk.
 
@@ -2507,7 +2507,7 @@ A single agent-less control probe tested the pattern-derived `Gpt_5_6_Reasoning`
 tone: it returned exactly `pong`, `contentOrigin: "DeepLeo"`, with no error in
 23.6s. Because this endpoint rejects unknown tones, this confirms a real registered
 route. Shipped as `gpt-5.6-think-deeper`. Independently reproduced on our tenant
-(20.1s, `pong`, `DeepLeo`) before merging [#5](https://github.com/cramt/m365-copilot-proxy/pull/5).
+(20.1s, `pong`, `DeepLeo`) before merging [#5](https://github.com/hithmast/m365-copilot-proxy/pull/5).
 Tool-calling reliability is unbenchmarked, so GPT-5.5 Think Deeper remains the
 default for agents.
 
@@ -2518,7 +2518,7 @@ maintainer preference.
 ### 12.15 — tone validation is THREE-state: `Gpt_5_6_Chat` is registered but dead 🟢
 
 **Hypothesis.** Tone validation is binary (§5): accepted ⇒ real route, rejected ⇒
-`Failed to invoke 'Chat'`. [#5](https://github.com/cramt/m365-copilot-proxy/pull/5)
+`Failed to invoke 'Chat'`. [#5](https://github.com/hithmast/m365-copilot-proxy/pull/5)
 carried that assumption forward, documenting `Gpt_5_6_Chat` as still-rejected.
 
 **Prediction.** Re-probing `Gpt_5_6_Chat` errors out exactly as it did in June 2026.
@@ -2563,7 +2563,7 @@ the gate is gone and the tone is mapped.
 
 ## 13. July 29 2026 — user-driven SSO for tenants that can't do TOTP (third-party)
 
-**Why this section exists.** [#4](https://github.com/cramt/m365-copilot-proxy/issues/4) surfaced
+**Why this section exists.** [#4](https://github.com/hithmast/m365-copilot-proxy/issues/4) surfaced
 the tenants the stored-credentials path simply cannot serve: authenticator-app/software-OATH
 disabled by policy, push/number-matching-only MFA, FIDO2, Windows Hello, or federation to
 Okta/Ping/Duo. There is no base32 seed to extract, so `loginAutomated` has no code to type. The
@@ -2573,7 +2573,7 @@ below worth more than n=1.
 
 ### H13.1 — A random loopback redirect works for the first-party client ❌ FALSIFIED
 
-**Source:** [@neffer77](https://github.com/neffer77) ([PR #3](https://github.com/cramt/m365-copilot-proxy/pull/3),
+**Source:** [@neffer77](https://github.com/neffer77) ([PR #3](https://github.com/hithmast/m365-copilot-proxy/pull/3),
 `scripts/raw-http-auth-probe.mjs`), n=1 live federated enterprise account, July 29 2026.
 
 **Result.** Federated SSO reached Entra, which rejected the generated
@@ -2668,7 +2668,7 @@ exits anyway); any script calling `getToken()` would not.
 **Still unverified, honestly:** the sign-in above completed via cached AAD SSO cookies, so a
 human never typed anything, and nobody has run this against a federated Okta/Ping/Duo tenant.
 The redirect capture, PKCE exchange and token usability are proven; the federated *UI* journey
-is not. If you're on such a tenant, [#4](https://github.com/cramt/m365-copilot-proxy/issues/4)
+is not. If you're on such a tenant, [#4](https://github.com/hithmast/m365-copilot-proxy/issues/4)
 is where to report.
 
 ---
@@ -2835,7 +2835,7 @@ edit collapsed it to one.
 
 ## 16. Sep 21 2026 — `disableMemory=1`: temporary chats that still remember
 
-Contributed as [#15](https://github.com/cramt/m365-copilot-proxy/pull/15) by @romunro, from a
+Contributed as [#15](https://github.com/hithmast/m365-copilot-proxy/pull/15) by @romunro, from a
 real complaint: driving the proxy fills the Copilot history sidebar with one saved thread per
 prompt. The fix adds `disableMemory=1` to the Chathub query — M365's temporary-chat control —
 and makes it the default (`M365_SAVE_HISTORY=1` opts back out).

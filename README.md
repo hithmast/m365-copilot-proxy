@@ -1,6 +1,11 @@
-# m365-copilot-proxy
+# @hithmast/m365-copilot-proxy
+
+[![GitHub repo](https://img.shields.io/badge/GitHub-hithmast%2Fm365--copilot--proxy-blue?logo=github)](https://github.com/hithmast/m365-copilot-proxy)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 Use Microsoft 365 Copilot as an LLM backend for OpenAI-compatible coding agents like [pi](https://pi.dev/) and [OpenClaw](https://docs.openclaw.ai/). Wraps M365 Copilot's WebSocket/SignalR API in an OpenAI-compatible interface with tool calling support.
+
+> **Private whitelabel build by [hithmast](https://github.com/hithmast)** — includes throttle queue, auto-heal monitor, dynamic model sync, and Claude Code auto-mode support.
 
 > **Want the gory protocol details?** See [docs/m365-copilot-api.md](docs/m365-copilot-api.md) — a full write-up of M365 Copilot's undocumented WebSocket API: auth, SignalR frames, tones/models, throttling, the "Disengaged" filter, and the Copilot Studio agent trick that makes tool calling work.
 
@@ -89,7 +94,7 @@ answer goes out only with a call from that answer, once that answer's turn has e
 ### 1. Install
 
 ```sh
-git clone https://github.com/cramt/m365-copilot-proxy
+git clone https://github.com/hithmast/m365-copilot-proxy
 cd m365-copilot-proxy
 pnpm install
 pnpm build
@@ -211,7 +216,7 @@ Contributed by [@EatonWu](https://github.com/EatonWu). Two honest caveats:
 - The redirect capture and token exchange are the same ones the automated path uses in
   production, but **nobody has yet run this end to end against a federated Okta/Ping/Duo
   tenant.** If that's you, please report in
-  [#4](https://github.com/cramt/m365-copilot-proxy/issues/4) — working or not.
+  [#4](https://github.com/hithmast/m365-copilot-proxy/issues/4) — working or not.
 
 > **Not device code.** The obvious headless alternative — `login.microsoft.com/device`
 > with a short code — is permanently dead here, not merely unimplemented. Initiation
@@ -369,13 +374,13 @@ a step-by-step install from scratch, Windows and macOS, is [docs/setup.md](docs/
 ### 6. Run on NixOS (systemd service)
 
 The proxy is a [Nitro](https://nitro.build/) service. The flake exposes a package
-(built from the workspace via [pnpm2nix](https://github.com/cramt/pnpm2nix)) and a NixOS
+(built from the workspace via [pnpm2nix](https://github.com/hithmast/pnpm2nix)) and a NixOS
 module:
 
 ```nix
 # flake.nix
 {
-  inputs.m365.url = "github:cramt/m365-copilot-proxy";
+  inputs.m365.url = "github:hithmast/m365-copilot-proxy";
 
   outputs = { nixpkgs, m365, ... }: {
     nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
@@ -401,7 +406,7 @@ module:
 The service runs as a hardened `DynamicUser` unit. Auth state (`msal-cache.json`,
 `agent-id.json`) persists in `/var/lib/m365-copilot-proxy`; a fresh deploy self-bootstraps
 via headless login using `secretsFile` + the bundled Chromium. To run the package directly
-without NixOS: `nix run github:cramt/m365-copilot-proxy -- 4141`.
+without NixOS: `nix run github:hithmast/m365-copilot-proxy -- 4141`.
 
 ## Available models
 
@@ -609,7 +614,7 @@ safety margin. Requests without tools go without it. Until October 2026 this rou
 **`claude-opus` is metered separately: 40 turns a day, 75 a week.** Opus 5.5 draws on a "priority
 access" budget distinct from the ~600-message conversation cap, and **every M365 turn costs one,
 whatever its size**. In an agent loop every tool call is a turn, so one coding task costs 3–5 and a
-day's budget is gone after about ten tasks. That's what [issue #18](https://github.com/cramt/m365-copilot-proxy/issues/18)
+day's budget is gone after about ten tasks. That's what [issue #18](https://github.com/hithmast/m365-copilot-proxy/issues/18)
 ran into; a shorter prompt doesn't help. Both budgets reset at **midnight UTC**, the weekly one on Monday.
 
 What the proxy does about it:

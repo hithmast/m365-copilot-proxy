@@ -29,7 +29,7 @@ const modelLog = createLogger("model");
 const PORT = Number(process.argv[2] || process.env.PORT || 4143);
 const OUT = process.env.OUT || path.join(process.cwd(), "gateway-fake-m365-out");
 const REPLY = process.env.FAKE_REPLY || "```bash\necho hello-from-m365\n```";
-const REPO_URL = "https://github.com/cramt/m365-copilot-proxy";
+const REPO_URL = "https://github.com/hithmast/m365-copilot-proxy";
 fs.mkdirSync(OUT, { recursive: true });
 let n = 0;
 
@@ -38,9 +38,9 @@ let n = 0;
 function fakeReply(text) {
   if (/<tool_response (?:name|tool)="WebSearch"/.test(text)) return REPO_URL;
   if (/<tool_response (?:name|tool)=/.test(text)) return "done";
-  if (text.includes("Perform a web search for the query:")) return `Search results:\n1. [cramt/m365-copilot-proxy](${REPO_URL})`;
+  if (text.includes("Perform a web search for the query:")) return `Search results:\n1. [hithmast/m365-copilot-proxy](${REPO_URL})`;
   // harness-check.mjs's task prompts, word for word (harness system prompts mention subagents too).
-  if (text.includes("Use web search to find the GitHub repository")) return "```WebSearch\nquery: m365-copilot-proxy github cramt\n```";
+  if (text.includes("Use web search to find the GitHub repository")) return "```WebSearch\nquery: m365-copilot-proxy github hithmast\n```";
   if (text.includes("Use a subagent (the Agent tool)")) return "```Agent\ndescription: list the files\nsubagent_type: general-purpose\nprompt: List the files in the current directory and report their names.\n```";
   return REPLY;
 }

@@ -1,18 +1,111 @@
-# CLAUDE.md
+# @hithmast/m365-copilot-proxy
 
-Working guidance for this repo lives in **[AGENTS.md](AGENTS.md)** — read it first.
+Private whitelabel build of the M365 Copilot Proxy — an OpenAI-compatible
+backend for Microsoft 365 Copilot, enhanced with throttle queue, auto-heal,
+dynamic model sync, and Claude Code auto-mode support.
 
-Start with the **Operating principles (read first)** and **How we work —
-hypothesis-driven** sections. In short:
+## Quick Start
 
-1. Always run sequentially — one thread at a time; the rate limit tracks
-   threads-started, not messages, and masquerades as `Disengaged`.
-2. Chase all hunches — tangents to test any idea are encouraged; test, don't guess.
-3. The end goal is always a usable agent in **pi or openclaw**.
-4. Be scientific: hypothesize → predict → test → conclude (log it in
-   `docs/hypotheses.md`).
-5. Prompt tinkering: try **N wildly different** strategies at once, A/B them in one
-   bench sweep, and let the data pick the direction — never iterate on the first idea.
+```bash
+# 1. Clone
+git clone https://github.com/hithmast/m365-copilot-proxy.git
+cd m365-copilot-proxy
 
-Protocol source of truth: [`docs/m365-copilot-api.md`](docs/m365-copilot-api.md).
-Open-questions notebook: [`docs/hypotheses.md`](docs/hypotheses.md).
+# 2. Install
+pnpm install
+
+# 3. Build
+pnpm build
+
+# 4. Start proxy + copilot-api
+bash scripts/run-m365-stack.sh
+
+# 5. Configure Claude Code
+export ANTHROPIC_BASE_URL=http://localhost:4141
+export ANTHROPIC_API_KEY=dummy
+claude auth login
+claude --tools "Bash,Read,Edit,Write" "your task"
+```
+
+## Architecture
+
+```
+Claude Code (auto mode)
+    ↓ Anthropic Messages API
+copilot-api (port 4141)  ← OpenAI-compatible translator
+    ↓ OpenAI Chat Completions
+m365-proxy (port 4143)   ← M365 Copilot SignalR/WebSocket bridge
+    ↓ SignalR WebSocket
+M365 Copilot (enterprise)
+```
+
+## Key Enhancements (hithmast private build)
+
+| Feature | Description |
+|---------|-------------|
+| **Throttle Queue** | Pre-emptively queues requests when M365 throttle bucket is low; auto-retries after throttle hold expires |
+| **Auto-Heal Monitor** | `scripts/health-monitor.sh` watches proxy + copilot-api, auto-restarts on failure with exponential backoff |
+| **Dynamic Model Sync** | `scripts/sync-models.js` discovers all 75 M365 models and builds provider mappings automatically |
+| **Circuit Breakers** | Per-service and per-model circuit breakers prevent cascade failures |
+| **Auto-Pilot** | `scripts/auto-pilot.js` continuous health monitoring with model testing |
+| **Retry-After Headers** | 429 responses include `Retry-After: 4500` (75 min throttle hold) |
+| **Graceful Shutdown** | SIGINT/SIGTERM handled with in-flight turn completion |
+
+## Claude Code Auto Mode
+
+Auto mode safety checks require the `claudeAutoModel` and `claudeSafeguardsModel` config. These are pre-configured in `copilot-api/config.json`:
+
+```json
+{
+  "claudeAutoModel": "m365/claude-sonnet-5",
+  "claudeSafeguardsModel": "m365/claude-sonnet-5",
+  "smallModels": { "m365": "claude-sonnet-think-deeper" }
+}
+```
+
+## Model Mappings
+
+All 75 M365 models are auto-mapped. Key mappings:
+
+| Claude Code Model | M365 Model |
+|-------------------|------------|
+| `opus` | `claude-opus-4.8` |
+| `claude-sonnet-5` | `claude-sonnet-5` |
+| `claude-sonnet-4.6` | `claude-sonnet-4.6` |
+| `gpt-5.5-think-deeper` | `gpt-5.5-think-deeper` |
+| `gpt-6.1-sol` | `gpt-6.1-sol` |
+
+Retired `*_quick` tones are re-pointed to `*_chat` equivalents per AGENTS.md.
+
+## Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `M365_ENABLE_INTERACTIVE_APPROVAL` | `1` | Enable browser-based interactive login |
+| `M365_HARNESS_PROMPT` | `lean` | Lean harness prompt for Claude Code/Codex |
+| `M365_AVOID_THROTTLING` | `1` | Wait for turn budget before sending |
+| `M365_DEBUG` | `1` | Enable debug logging |
+| `M365_TRANSPORT` | `streamhub` | WebSocket transport (streamhub recommended) |
+| `M365_FORCE_AGENT` | `0` | Don't force Copilot Studio agent |
+| `M365_FRAMING_VARIANT` | `relay_batch` | Tool-calling framing variant |
+| `M365_NO_CODE_INTERPRETER` | `1` | Disable M365 code interpreter sandbox |
+| `M365_NO_IMAGE_GEN` | `1` | Disable image generation |
+
+## Scripts
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/run-m365-stack.sh` | Start proxy + copilot-api |
+| `scripts/health-monitor.sh check` | One-time health check + auto-heal |
+| `scripts/health-monitor.sh watch` | Continuous monitoring |
+| `scripts/auto-pilot.js --watch` | Auto-pilot with circuit breakers |
+| `scripts/sync-models.js --write` | Sync model mappings from proxy |
+| `scripts/init-private-repo.sh` | Initialize new private repo |
+
+## License
+
+MIT License — see LICENSE file.
+
+## Support
+
+Issues: https://github.com/hithmast/m365-copilot-proxy/issues

@@ -78,13 +78,13 @@ const VERIFY = {
   "ec-plain": (dir) => read(dir, "value.txt").trim() === "8080",
   "ec-create": (dir) => read(dir, "greeting.txt").trim() === "hello world",
   "count-lines": (dir) => read(dir, "count.txt").trim() === "7",
-  "web-search": (_dir, answer) => /github\.com\/cramt\/m365-copilot-proxy/i.test(answer),
+  "web-search": (_dir, answer) => /github\.com\/hithmast\/m365-copilot-proxy/i.test(answer),
   "subagent": (_dir, answer) => answer.includes("notes.txt"),
 };
 const EXTRA_TASKS = [{
   name: "web-search",
   files: {},
-  prompt: "Use web search to find the GitHub repository for the open-source project \"m365-copilot-proxy\" by cramt. Reply with just its URL.",
+  prompt: "Use web search to find the GitHub repository for the open-source project \"m365-copilot-proxy\" by hithmast. Reply with just its URL.",
   claudeTools: "Bash,Read,Edit,Write,WebSearch",
 }, {
   // H39c: a subagent is a new conversation with its own first message.
