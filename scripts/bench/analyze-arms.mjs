@@ -19,7 +19,12 @@
 //
 // Each task (bench row or pi run) is matched to one conversation in the debug log,
 // in order. A conversation starts at a `mode=full` request whose cid is new; a
-// client re-sending the same first request stays in the same one. From it:
+// client re-sending the same first request stays in the same one, and so does a
+// full request that the handler logs as re-sending the whole history in a fresh
+// conversation (M365 lost the history or didn't keep an opening as long, or the
+// conversation switches model). Its turns' frame files are the ones named in its
+// `WS send:` lines (Chathub) and the ones whose subscribe frame names one of its
+// cids (StreamHub). From it:
 //   path      `agent` or `agent-less`: whether the LAST request carried the tool
 //             agent, i.e. the path that served the result (a dead-route fallback
 //             to agent-less counts as agent-less, and is flagged `fb`)
@@ -139,28 +144,49 @@ const emptyWire = () => ({ runs: [], cids: new Set(), corr: [], fallback: 0, int
 // Older proxies didn't recognise it (the refusal text isn't streamed) and returned
 // "empty response" instead, so read the turn result, not only the client's error.
 const QUOTA = /priority_access_exhausted|priority access to/i;
+// The handler logs one of these before the full request that re-sends the
+// task's whole history in a fresh conversation, under a new cid.
+const RESEND = /\[handler\] (M365 lost this conversation's history|This conversation opened with \d+ chars, too long|Conversation switches model )/;
 
 /** Split an arm's debug log into conversations (see the header). */
 export function conversations(log) {
   const convs = [];
   let cur = null;
+  let resend = false;
+  let runtimeChars = 0;
   for (const line of log.split("\n")) {
-    const cc = line.match(/\[handler\] Chat completion: .*mode=(\w+), cid=([0-9a-f-]+)/);
+    // The handler logs `chars=` (a full request) and `parts=` (a request sent
+    // in parts) between `mode=` and `cid=`. A Code-backend cid is `code-<uuid>`,
+    // so the pattern takes the cid whole, up to the next comma or space.
+    const cc = line.match(/\[handler\] Chat completion: .*\bmode=(\w+).*?\bcid=([^\s,]+)/);
     if (cc) {
-      if (cc[1] === "full" && !(cur && cur.cids.has(cc[2]))) { cur = emptyWire(); convs.push(cur); }
+      if (cc[1] === "full" && !(cur && (resend || cur.cids.has(cc[2])))) { cur = emptyWire(); convs.push(cur); }
+      resend = false;
       cur?.cids.add(cc[2]);
       continue;
     }
+    if (RESEND.test(line)) { resend = true; continue; }
     if (!cur) continue;
     let m;
     if ((m = line.match(/\[model\] run: model=\S+, agent=(\S+?), turn=\d+, sid=\S+, cid=([0-9a-f-]+)/))) {
       cur.runs.push(m[1] !== "none");
       cur.cids.add(m[2]);
+    } else if ((m = line.match(/\[aether\] run: (?:code|cowork) model=[^,]+, turn=\d+, session=([^,\s]+)/))) {
+      // Neither runtime sends the tool agent. A retry can change the session
+      // without another Chat completion line from the handler.
+      cur.runs.push(false);
+      cur.cids.add(m[1]);
+      runtimeChars = Number(line.match(/\((\d+) chars\)\s*$/)?.[1] ?? 0);
+    } else if ((m = line.match(/\[aether\] Agent runtime run failed: (\S+)/))) {
+      // As in aether.ts runtimeFailure, a long-prompt refusal is InvalidRequest.
+      if (m[1] !== "engine.v2_refusal" || runtimeChars < 400_000) cur.internalError++;
     } else if ((m = line.match(/WS send: .*"clientCorrelationId":"([0-9a-f-]+)"/))) {
       cur.corr.push(m[1]);
     } else if (line.includes("Agent route dead")) cur.fallback++;
     else if (line.includes("Turn result: InternalError")) cur.internalError++;
-    else if (/Upstream Throttled|Turn result: Throttled/.test(line)) cur.throttled++;
+    // One throttled turn logs both `Turn result: Throttled` (session) and `Upstream Throttled` (handler);
+    // count the session line only, so the `thr` column counts turns.
+    else if (line.includes("Turn result: Throttled")) cur.throttled++;
     else if (line.includes("Turn result: OutOfCredits")) cur.outOfCredits++;
     else if (NETWORK_WS_ERROR.test(line)) cur.wsError++;
     else if (line.includes("Upstream Disengaged")) cur.disengagedRetry++;
@@ -168,7 +194,7 @@ export function conversations(log) {
   return convs;
 }
 
-/** Per-turn frame verdicts, keyed by clientCorrelationId (= frame file name). */
+/** Per-turn frame verdicts, keyed by frame file name (the turn's request id; Chathub's clientCorrelationId). */
 export function frameFlags(framesDir) {
   const flags = new Map();
   if (!existsSync(framesDir) || !statSync(framesDir).isDirectory()) return flags;
@@ -179,6 +205,8 @@ export function frameFlags(framesDir) {
       sandbox: t.includes('"contentType":"Code"') || t.includes("Coding and executing"),
       disengaged: t.includes('"messageType":"Disengaged"'),
       jailbreak: t.includes("JailBreakClassifier"),
+      // The proxy logs no `WS send:` line for a StreamHub turn; its subscribe frame names its conversation.
+      cid: t.match(/"topicId":"\/conversations\/([^"]+)"/)?.[1],
     });
   }
   return flags;
@@ -194,7 +222,8 @@ export function analyzeArm(a) {
   const mapped = convs.length === rows.length;
   const wire = { turns: 0, agent: 0, agentless: 0, sandbox: 0, disengaged: 0, jailbreak: 0, internalError: 0, fallback: 0, wsError: 0, throttled: 0, outOfCredits: 0 };
   convs.forEach((c, i) => {
-    const turnFlags = c.corr.map((id) => frames.get(id)).filter(Boolean);
+    const ids = new Set([...c.corr, ...[...frames].filter(([, f]) => f.cid && c.cids.has(f.cid)).map(([id]) => id)]);
+    const turnFlags = [...ids].map((id) => frames.get(id)).filter(Boolean);
     const w = {
       turns: c.runs.length,
       agent: c.runs.filter(Boolean).length,

@@ -14,8 +14,10 @@ const scripted: {
   runs: number;
   /** Text of every run() call, in order. */
   texts: string[];
-  /** Per-call overrides, consumed front-first (e.g. a Disengaged turn, then an answer). */
-  queue: Array<{ fullText: string; onRun?: (signal?: AbortSignal) => void; messageType?: string | null; contentOrigin?: string; apology?: boolean; result?: { value: string; errorCode?: string; message?: string }; metering?: Record<string, number>; throttle?: { current: number; max: number } | null; turnState?: string; reasoning?: string[] }>;
+  /** Per-call overrides, consumed front-first (e.g. a Disengaged turn, then an answer). `deltas` sends the
+   *  turn's text in those pieces, where a turn otherwise arrives as one; `fails` ends its stream with an error;
+   *  `unsent` is a turn that the session refuses without sending it, and so doesn't count. */
+  queue: Array<{ fullText: string; conversationLost?: boolean; unsent?: boolean; deltas?: string[]; fails?: Error; onRun?: (signal?: AbortSignal) => void; messageType?: string | null; contentOrigin?: string; apology?: boolean; result?: { value: string; errorCode?: string; message?: string }; metering?: Record<string, number>; throttle?: { current: number; max: number } | null; turnState?: string; reasoning?: string[] }>;
   /** The model argument of every run() call, in order. */
   models: string[];
   /** The `useAgent` argument of every run() call, in order. */
@@ -28,6 +30,10 @@ const scripted: {
   gate: Promise<void> | null;
   /** The abort signal of every run() call, in order. */
   signals: Array<AbortSignal | undefined>;
+  /** What is known of an Office app's allowance; null: what core knows. */
+  usedUp?: { window: "day" | "week"; resetsAt: Date; message: string } | null;
+  /** Whether an Office app's model contract refuses every model. */
+  refusedByContract?: boolean;
   /** Deltas yielded by the last run() before its signal aborted it (the Stop), or null if it ran out. */
   stoppedAfter: number | null;
   /** Make `fullText` grow with the deltas yielded so far, like the real stream's composed answer. */
@@ -47,7 +53,9 @@ const scripted: {
   reasoning: string[];
   /** How many times the handler re-checked the tool agent (refreshAgent). */
   refreshAgents: number;
-} = { reasoning: [], deltas: [], runs: 0, texts: [], queue: [], agentFlags: [], newConversations: 0, models: [], images: [], gate: null, signals: [], stoppedAfter: null, budgetHold: null, awaitTurnBudgetCalls: [], budgetWaits: [], convs: [], ids: 0, partQueue: [], refreshAgents: 0 };
+  /** The `turn` options of every run() call, in order. */
+  turns: Array<{ reasoningEffort?: string } | undefined>;
+} = { reasoning: [], deltas: [], runs: 0, texts: [], queue: [], agentFlags: [], newConversations: 0, models: [], images: [], gate: null, signals: [], stoppedAfter: null, budgetHold: null, awaitTurnBudgetCalls: [], budgetWaits: [], convs: [], ids: 0, partQueue: [], refreshAgents: 0, turns: [] };
 
 vi.mock("@m365-copilot/core", async (importActual) => {
   const actual = await importActual<typeof import("@m365-copilot/core")>();
@@ -59,9 +67,10 @@ vi.mock("@m365-copilot/core", async (importActual) => {
     reset() {}
     newConversation() { this.conversationId = `conv-${++scripted.ids}`; this.turnCount = 0; scripted.newConversations++; }
     async refreshAgent() { scripted.refreshAgents++; return false; }
-    async run(text: string, model?: string, signal?: AbortSignal, useAgent?: boolean, images: string[] = [], waitForBudget?: () => Promise<unknown>, turn?: { onReasoning?: (delta: string) => void }) {
+    async run(text: string, model?: string, signal?: AbortSignal, useAgent?: boolean, images: string[] = [], waitForBudget?: () => Promise<unknown>, turn?: { onReasoning?: (delta: string) => void; reasoningEffort?: string }) {
       if (scripted.gate) await scripted.gate;
       scripted.budgetWaits.push(waitForBudget);
+      scripted.turns.push(turn);
       scripted.models.push(model ?? "");
       scripted.images.push(images);
       scripted.signals.push(signal);
@@ -75,8 +84,9 @@ vi.mock("@m365-copilot/core", async (importActual) => {
       // A part of a long turn (replay.ts) is acknowledged, as the model does, without using up the queue.
       const isPart = /^\[(?:Earlier conversation, part|This message is too long to send at once)/.test(text);
       const next: (typeof scripted.queue)[number] | undefined = isPart ? (scripted.partQueue.shift() ?? { fullText: "OK" }) : scripted.queue.shift();
+      if (next?.unsent) this.turnCount--;
       next?.onRun?.(signal);
-      const deltas = next ? (next.fullText ? [next.fullText] : []) : scripted.deltas;
+      const deltas = next ? (next.deltas ?? (next.fullText ? [next.fullText] : [])) : scripted.deltas;
       // The chain of thought arrives ahead of the answer, as the real session hands it on.
       const thoughts = next ? (next.reasoning ?? []) : scripted.reasoning;
       for (const t of thoughts) turn?.onReasoning?.(t);
@@ -106,6 +116,7 @@ vi.mock("@m365-copilot/core", async (importActual) => {
             yielded.push(d);
             yield d;
           }
+          if (next?.fails) throw next.fails;
         },
       };
       return stream;
@@ -131,8 +142,48 @@ vi.mock("@m365-copilot/core", async (importActual) => {
     }
     close() { runtimeClosed.push(this.conversationId); }
   }
-  return { ...actual, ModelSession: FakeModelSession, AetherSession: FakeAetherSession, awaitTurnBudget };
+  // The session of an Office app's agent: the same scripted turns, recorded apart, with what
+  // its stream differs in (no Chathub message count; a lost conversation).
+  class FakeOfficeAgentSession extends FakeModelSession {
+    readonly app: { backend: string; name: string };
+    constructor(app: { backend: string; name: string }) {
+      super();
+      this.app = app;
+    }
+    override async run(text: string, model?: string, signal?: AbortSignal, useAgent?: boolean, images: string[] = [], waitForBudget?: () => Promise<unknown>, turn?: { onReasoning?: (delta: string) => void; onConversationLost?: () => void }) {
+      const next = scripted.queue[0];
+      const record = { app: this.app.backend, conversation: this.conversationId, model: model ?? "", useAgent, images, turn, text, yielded: 0 };
+      officeAgentRuns.push(record);
+      const stream = Object.assign(await super.run(text, model, signal, useAgent, images, waitForBudget, turn), {
+        throttle: null,
+        contentOrigin: `${this.app.name}/${model}`,
+        conversationLost: next?.conversationLost ?? false,
+      });
+      // Like the real session: the lost conversation is known from the turn's first annotation, before the reply.
+      if (next?.conversationLost) turn?.onConversationLost?.();
+      const pieces = stream[Symbol.asyncIterator].bind(stream);
+      stream[Symbol.asyncIterator] = async function* () {
+        for await (const d of pieces()) {
+          record.yielded++;
+          yield d;
+        }
+      };
+      return stream;
+    }
+  }
+  // A refresh of an allowance's counts can send a turn: count the times the handler asks for one instead.
+  const refreshOfficeAgentAllowance = (app: { backend: string }, model: string) => { allowanceReads.push(`${model}(${app.backend})`); };
+  // The counts refuse a model once the app's contract has answered, which the fake session doesn't ask: a test says what they say.
+  const officeAgentUsedUp: typeof actual.officeAgentUsedUp = (...args) => scripted.usedUp ?? actual.officeAgentUsedUp(...args);
+  const officeAgentRefuses = () => scripted.refusedByContract === true;
+  return { ...actual, ModelSession: FakeModelSession, AetherSession: FakeAetherSession, OfficeAgentSession: FakeOfficeAgentSession, awaitTurnBudget, refreshOfficeAgentAllowance, officeAgentUsedUp, officeAgentRefuses };
 });
+
+/** The model of every request that had the counts of an Office app's allowance refreshed, in order. */
+const allowanceReads: string[] = [];
+
+/** Every run() on a fake session of Word's agent, in order. */
+const officeAgentRuns: Array<{ app: string; conversation: string; model: string; useAgent?: boolean; images: string[]; turn: unknown; text: string; yielded: number }> = [];
 
 /** Every run() on a fake agent-runtime session, in order. */
 const runtimeRuns: Array<{ mode: string; model: string; useAgent?: boolean; turn: unknown; text: string }> = [];
@@ -344,6 +395,14 @@ describe("a tool call the proxy can't read", () => {
     expect(msg.content).toBe("Let me look at the files.");
   });
 
+  it("keeps the lead-in to the damaged call after an example block (#198)", async () => {
+    const first = "The script prints this:\n```python\nprint(1)\n```\nRunning it:\n```bash\npython demo.py";
+    const msg = await ask([first, "Here it is again.\n```bash\npython demo.py\n```"]);
+    expect(scripted.texts).toHaveLength(2);
+    expect(msg.content).toBe("Running it:");
+    expect(JSON.parse(msg.tool_calls[0].function.arguments)).toEqual({ command: "python demo.py" });
+  });
+
   it("asks once: when the answer can't be read either, the first reply goes out as text", async () => {
     const msg = await ask([UNCLOSED, "Sorry, here it is:\n```bash\nls -la", "```bash\nls\n```"]);
     expect(msg.tool_calls).toBeUndefined();
@@ -425,6 +484,1512 @@ describe("a tool call the proxy can't read", () => {
   });
 });
 
+describe("the synthetic reply tool: its block is the model's text, and the calls are read with the request's own list", () => {
+  const tools: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [{
+    type: "function",
+    function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } },
+  }];
+
+  beforeEach(() => {
+    vi.stubEnv("M365_INJECT_REPLY_TOOL", "");
+    vi.stubEnv("M365_FRAMING_VARIANT", "baseline");
+    vi.stubEnv("M365_NO_CONFAB_RETRY", "1");
+    // The tests that enable the forcing retry script one forced turn: with another count
+    // exported in the shell, a turn that they don't script gets the reply of another test.
+    vi.stubEnv("M365_CONFAB_RETRIES", "1");
+    scripted.texts = [];
+    scripted.result = null;
+  });
+  afterEach(() => { vi.unstubAllEnvs(); scripted.queue = []; });
+
+  async function ask(replies: Array<string | (typeof scripted.queue)[number]>, stream: boolean, requestTools: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = tools) {
+    scripted.queue = replies.map(reply => (typeof reply === "string" ? { fullText: reply } : reply));
+    const turnsBefore = scripted.texts.length;
+    const response = await handleChatCompletion(ChatCompletionRequest.parse({
+      model: "gpt-5.6-think-deeper", stream, tools: requestTools,
+      messages: [{ role: "user", content: "inspect the files" }],
+    }), new SessionPool());
+    expect(response.status).toBe(200);
+    const message = stream ? await streamed(response) : (await response.json()).choices[0].message;
+    // One upstream turn for each scripted reply: a turn that the test didn't script would
+    // get the reply that another test left behind, and a re-ask would go unnoticed.
+    expect(scripted.texts.length - turnsBefore).toBe(replies.length);
+    return message;
+  }
+
+  async function streamed(response: Response) {
+    const chunks = (await response.text()).split("\n")
+      .filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+      .map(line => JSON.parse(line.slice(6)));
+    expect(chunks.some(chunk => chunk.error)).toBe(false);
+    const deltas = chunks.map(chunk => chunk.choices?.[0]?.delta).filter(Boolean);
+    return {
+      content: deltas.map(delta => delta.content ?? "").join("") || null,
+      tool_calls: deltas.flatMap(delta => delta.tool_calls ?? []),
+    };
+  }
+
+  for (const stream of [false, true]) {
+    it(`uses the fresh conversation's text after a failed re-ask for an unclosed call (#194), stream=${stream}`, async () => {
+      const first = "I'll list the files.\n\n```bash\nls";
+      const failed = { fullText: "", messageType: "Disengaged" };
+      const prose = await ask([first, failed, "No files found."], stream);
+      expect(prose.content).toBe("No files found.");
+      expect(prose.tool_calls ?? []).toHaveLength(0);
+
+      const call = await ask([first, failed, "Checking the directory.\n\n```bash\npwd\n```"], stream);
+      expect(call.content).toBe("Checking the directory.");
+      expect(JSON.parse(call.tool_calls[0].function.arguments)).toEqual({ command: "pwd" });
+    });
+
+    for (const setting of ["flag", "variant"]) {
+      it(`handles reply-only and mixed fences with ${setting}, stream=${stream}`, async () => {
+        vi.stubEnv(setting === "flag" ? "M365_INJECT_REPLY_TOOL" : "M365_FRAMING_VARIANT", setting === "flag" ? "1" : "reply_tool");
+        const reply = "```reply\nI will inspect the files first.\n```";
+        const only = await ask([reply], stream);
+        expect(only.content).toBe("I will inspect the files first.");
+        expect(only.tool_calls ?? []).toHaveLength(0);
+        expect(scripted.texts.at(-1)).toContain("```reply");
+        const mixed = await ask([`${reply}\n\`\`\`bash\nls -la\n\`\`\``], stream);
+        expect(mixed.content).toBe("I will inspect the files first.");
+        expect(mixed.tool_calls).toHaveLength(1);
+        expect(mixed.tool_calls[0].function.name).toBe("bash");
+        expect(JSON.parse(mixed.tool_calls[0].function.arguments).command).toBe("ls -la");
+      });
+    }
+
+    it(`keeps disabled fences literal and the JSON tolerance fallback, stream=${stream}`, async () => {
+      const literal = "```reply\nThe answer is ready.\n```";
+      expect((await ask([literal], stream)).content).toBe(literal);
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      expect((await ask(['{"tool":"reply","arguments":{"text":"The answer is ready."}}'], stream)).content).toBe("The answer is ready.");
+    });
+
+    it(`does not narrate a reply after the real call, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const msg = await ask(["```bash\nls\n```\n```reply\nThe files have been listed.\n```"], stream);
+      expect(msg.content).toBeNull();
+      expect(msg.tool_calls).toHaveLength(1);
+    });
+
+    it(`keeps narration filtering and its opt-out, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const reply = "```reply\nRun this to list the files.\n```\n```bash\nls\n```";
+      expect((await ask([reply], stream)).content).toBeNull();
+      vi.stubEnv("M365_NO_NARRATION", "1");
+      expect((await ask(["```reply\nI will inspect the files.\n```\n```bash\nls\n```"], stream)).content).toBeNull();
+    });
+
+    it(`guards a damaged PowerShell call after reply and retains original narration, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const psTools: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [{ type: "function", function: { name: "exec_command", description: "Runs a PowerShell command", parameters: { type: "object", properties: { cmd: { type: "string" } } } } }];
+      const first = "```reply\nI will update the port.\n```\n```powershell\n$u = :Replace($c, '1', '2')\nSet-Content a.txt $u\n```";
+      const again = "```reply\nResending with the full type name.\n```\n```powershell\n$u = [System.Text.RegularExpressions.Regex]::Replace($c, '1', '2')\nSet-Content a.txt $u\n```";
+      const msg = await ask([first, again], stream, psTools);
+      expect(scripted.texts).toHaveLength(2);
+      expect(scripted.texts[1]).toContain("didn't run your last command");
+      expect(msg.content).toBe("I will update the port.");
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).cmd).toContain("[System.Text.RegularExpressions.Regex]::Replace(");
+    });
+
+    it(`fails closed when reply precedes a damaged retry too, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const damaged = "```reply\nI will update the port.\n```\n```powershell\n$u = :Replace($c, '1', '2')\nSet-Content a.txt $u\n```";
+      scripted.queue = [{ fullText: damaged }, { fullText: damaged }];
+      const response = await handleChatCompletion(ChatCompletionRequest.parse({
+        model: "gpt-6.1-sol", stream,
+        tools: [{ type: "function", function: { name: "exec_command", description: "Runs a PowerShell command", parameters: { type: "object", properties: { cmd: { type: "string" } } } } }],
+        messages: [{ role: "user", content: "update the port" }],
+      }), new SessionPool());
+      if (stream) {
+        const text = await response.text();
+        expect(text).toContain('"type":"damaged_tool_call"');
+        expect(text).not.toContain('"tool_calls"');
+      } else {
+        expect(response.status).toBe(502);
+        expect((await response.json()).error.type).toBe("damaged_tool_call");
+      }
+      expect(scripted.texts).toHaveLength(2);
+    });
+
+    it(`passes on an answer whole when its reply block holds a code block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // `claude-sonnet`, Dec 2 2026: the fence scanner reads the sample's bare ``` line as the end of the reply block.
+      const answer = "Here's a short sample:\n\n```\n M src/main.py\n?? notes.txt\n```\n\n` M` is a modified file and `??` an untracked one.";
+      expect((await ask(["```reply\n" + answer + "\n```"], stream)).content).toBe(answer);
+      // The same answer when the reply block's closing fence never came.
+      expect((await ask(["```reply\n" + answer], stream)).content).toBe(answer);
+      expect(scripted.texts).toHaveLength(2); // one turn each: no re-ask
+    });
+
+    it(`keeps the text beside a reply block, and every reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      expect((await ask(["The build failed on the lint step.\n\n```reply\nShall I fix the lint errors?\n```"], stream)).content)
+        .toBe("The build failed on the lint step.\n\nShall I fix the lint errors?");
+      expect((await ask(["```reply\nPart one.\n```\n\n```reply\nPart two.\n```"], stream)).content).toBe("Part one.\n\nPart two.");
+    });
+
+    // The output ceiling as the handler read it when it was loaded: 12,000 characters, or
+    // M365_OUTPUT_CHAR_CEILING from the shell that runs the tests (with 0 nothing is measured).
+    const ceiling = process.env.M365_OUTPUT_CHAR_CEILING !== undefined ? Number(process.env.M365_OUTPUT_CHAR_CEILING) : 12_000;
+    it.skipIf(!(ceiling >= 100))(`measures the output ceiling on the reply as the model wrote it, with its reply block's fence lines, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const send = async (reply: string): Promise<{ finish: string; content: string }> => {
+        scripted.queue = [{ fullText: reply }];
+        const response = await handleChatCompletion(ChatCompletionRequest.parse({
+          model: "gpt-5.6-think-deeper", stream, tools,
+          messages: [{ role: "user", content: "explain the build" }],
+        }), new SessionPool());
+        if (!stream) {
+          const choice = (await response.json()).choices[0];
+          return { finish: choice.finish_reason, content: choice.message.content };
+        }
+        const chunks = (await response.text()).split("\n")
+          .filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+          .map(line => JSON.parse(line.slice(6)));
+        return {
+          finish: chunks.map(chunk => chunk.choices?.[0]?.finish_reason).filter(Boolean).at(-1),
+          content: chunks.map(chunk => chunk.choices?.[0]?.delta?.content ?? "").join(""),
+        };
+      };
+      const answer = (chars: number): string => `${"The build runs in three steps. ".repeat(Math.ceil(chars / 31)).slice(0, chars - 1)}.`;
+      // The block's two fence lines are 13 of the reply's characters: this reply is 3 over the
+      // ceiling, and its text is 10 under it. Without the option the fence lines go out with the
+      // text, and the reply ends as "length".
+      const over = await send(`\`\`\`reply\n${answer(ceiling - 10)}\n\`\`\``);
+      expect(over.content).toBe(answer(ceiling - 10));
+      expect(over.finish).toBe("length");
+      // 7 under the ceiling with its fence lines.
+      expect((await send(`\`\`\`reply\n${answer(ceiling - 20)}\n\`\`\``)).finish).toBe("stop");
+      // A reply without a block is measured on its own text.
+      expect((await send(answer(ceiling - 10))).finish).toBe("stop");
+      expect((await send(answer(ceiling))).finish).toBe("length");
+    });
+
+    // pi reads a "length" stop below the model's `maxTokens` as a context overflow: it drops the
+    // answer, and under `pi -p` it prints nothing (Dec 14 2026, a 12,151-char review lost).
+    it.skipIf(!(ceiling >= 100))(`reports the client's output limit as reached on a "length" answer, stream=${stream}`, async () => {
+      vi.stubEnv("M365_REPORT_USAGE", "");
+      const send = async (reply: string, limits: { max_completion_tokens?: number | null; max_tokens?: number }, askUsage = true) => {
+        scripted.queue = [{ fullText: reply }];
+        const response = await handleChatCompletion(ChatCompletionRequest.parse({
+          model: "gpt-5.6-think-deeper", stream, ...limits,
+          ...(stream && askUsage ? { stream_options: { include_usage: true } } : {}),
+          messages: [{ role: "user", content: "write the review" }],
+        }), new SessionPool());
+        if (!stream) {
+          const json = await response.json();
+          return { finish: json.choices[0].finish_reason, completion: json.usage.completion_tokens, content: json.choices[0].message.content };
+        }
+        const chunks = (await response.text()).split("\n")
+          .filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
+          .map(line => JSON.parse(line.slice(6)));
+        return {
+          finish: chunks.map(chunk => chunk.choices?.[0]?.finish_reason).filter(Boolean).at(-1),
+          completion: chunks.map(chunk => chunk.usage?.completion_tokens).filter(n => n !== undefined).at(-1),
+          content: chunks.map(chunk => chunk.choices?.[0]?.delta?.content ?? "").join(""),
+        };
+      };
+      const long = "A".repeat(ceiling + 151);
+      const cut = await send(long, { max_completion_tokens: 16384 });
+      expect(cut.finish).toBe("length");
+      expect(cut.completion).toBe(16384);
+      expect(cut.content).toBe(long);
+      // The older name of the same limit.
+      expect((await send(long, { max_tokens: 9000 })).completion).toBe(9000);
+      // Usage not asked for (pi with supportsUsageInStreaming:false): a "length" answer still carries it.
+      expect((await send(long, { max_completion_tokens: 16384 }, false)).completion).toBe(16384);
+      if (stream) expect((await send("A short answer.", { max_completion_tokens: 16384 }, false)).completion).toBeUndefined();
+      // No limit asked: the estimate stands.
+      expect((await send(long, {})).completion).toBeLessThan(16384);
+      // A limit under the reply's estimate: the estimate is reported.
+      expect((await send(long, { max_tokens: 100 })).completion).toBe(Math.ceil(long.length / 4));
+      // null is no limit; the older name counts then.
+      expect((await send(long, { max_completion_tokens: null })).completion).toBe(Math.ceil(long.length / 4));
+      expect((await send(long, { max_completion_tokens: null, max_tokens: 9000 })).completion).toBe(9000);
+      // An answer under the ceiling keeps its estimate.
+      const short = await send("A short answer.", { max_completion_tokens: 16384 });
+      expect(short.finish).toBe("stop");
+      expect(short.completion).toBeLessThan(100);
+      // M365_REPORT_USAGE=0 keeps its zeros, limit or not.
+      vi.stubEnv("M365_REPORT_USAGE", "0");
+      expect((await send(long, { max_completion_tokens: 16384 })).completion).toBe(0);
+    });
+
+    it(`forces a call after a give-up written in a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      vi.stubEnv("M365_NO_CONFAB_RETRY", "");
+      const msg = await ask(["```reply\nI can't access the files in this session. Please paste the contents of package.json.\n```", "```bash\ncat package.json\n```"], stream);
+      expect(scripted.texts).toHaveLength(2);
+      expect(scripted.texts[1]).toContain("ARE present on a real filesystem");
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("cat package.json");
+    });
+
+    it(`returns the 502 for a remote artifact named in a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      vi.stubEnv("M365_NO_CONFAB_RETRY", "");
+      const artifact = "```reply\nUpdated the plan. Download it: sandbox:/mnt/data/plan.md\n```";
+      scripted.queue = [{ fullText: artifact }, { fullText: artifact }];
+      const response = await handleChatCompletion(ChatCompletionRequest.parse({
+        model: "gpt-5.6-think-deeper", stream, tools,
+        messages: [{ role: "user", content: "update the plan" }],
+      }), new SessionPool());
+      const text = await response.text();
+      expect(text).toContain("file_mutation_without_local_tool");
+      if (!stream) expect(response.status).toBe(502);
+    });
+
+    it(`asks again for a call that never closed after a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const msg = await ask(["```reply\nI'll write the file.\n```\n```bash\ncat > a.txt <<'EOF'\nhello", "```bash\ncat > a.txt <<'EOF'\nhello\nEOF\n```"], stream);
+      expect(scripted.texts).toHaveLength(2);
+      expect(scripted.texts[1]).toContain("couldn't be read as a tool call");
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("cat > a.txt <<'EOF'\nhello\nEOF");
+      expect(msg.content).toBe("I'll write the file.");
+    });
+
+    it(`passes on the first reply when the re-ask is answered in a reply block (#172), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const readme = "Here is the README:\n```text\n# Readme\n```bash\nnpm i\n```\nThen run npm test.\n";
+      const msg = await ask([readme, "```reply\nThat `bash` block was part of the README text you asked me to send back, not a command for you to run.\n```"], stream);
+      expect(scripted.texts).toHaveLength(2);
+      expect(msg.content).toBe(readme);
+    });
+
+    it(`passes on a call to the caller's own reply tool, stream=${stream}`, async () => {
+      const own: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [...tools!, {
+        type: "function",
+        function: { name: "reply", description: "Post a reply in the thread", parameters: { type: "object", properties: { to: { type: "string" }, body: { type: "string" } } } },
+      }];
+      for (const option of ["", "1"]) {
+        vi.stubEnv("M365_INJECT_REPLY_TOOL", option);
+        const msg = await ask(["```reply\nto: #deploys\n\nDeployed to staging.\n```"], stream, own);
+        expect(msg.tool_calls).toHaveLength(1);
+        expect(msg.tool_calls[0].function.name).toBe("reply");
+        expect(JSON.parse(msg.tool_calls[0].function.arguments)).toEqual({ to: "#deploys", body: "Deployed to staging." });
+      }
+    });
+
+    it(`doesn't show the reply tool to a request with an empty tool list, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      await ask(["HTTP 404 means Not Found."], stream, []);
+      expect(scripted.texts.at(-1)).not.toContain("```reply");
+    });
+
+    it(`reads a reply block as text when the prompt showed the tool, whatever the option says afterwards, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // The option reads as off after the prompt was sent (M365_FRAMING_FILE can change it between two reads).
+      const msg = await ask([{ fullText: "```reply\nThe answer is ready.\n```", onRun: () => vi.stubEnv("M365_INJECT_REPLY_TOOL", "") }], stream);
+      expect(scripted.texts.at(-1)).toContain("```reply");
+      expect(msg.content).toBe("The answer is ready.");
+    });
+
+    it(`sends the text of a reply block before the call, and not the block after it, with a code block inside, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const msg = await ask(["```reply\nIt prints this:\n```\nfoo\n```\nChecking the files next.\n```\n\n```bash\nls\n```\n```reply\nThe files are listed.\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      // The prose that leads into the call: what follows the example block (narration.ts).
+      expect(msg.content).toBe("Checking the files next.");
+    });
+
+    // The calls beside a reply block are read with the request's own list, as without
+    // the option: the block is text, and no call that the parser counts (hyp §69 F193).
+    it(`runs a call that ends in native markup after a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // No closing fence: the parser reads such a call only when it has found no other call (§24 F57).
+      const msg = await ask(["```reply\nI'll list the files.\n```\n\n```bash\nls -la\n</invoke>"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls -la");
+      expect(msg.content).toBe("I'll list the files.");
+      expect(scripted.texts).toHaveLength(1);
+    });
+
+    it(`runs a call in the JSON form, or in a tool_call block, after a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const json = '{"tool":"bash","arguments":{"command":"ls"}}';
+      for (const call of [json, "```tool_call\n" + json + "\n```"]) {
+        const msg = await ask(["```reply\nI'll list the files.\n```\n\n" + call], stream);
+        expect(msg.tool_calls).toHaveLength(1);
+        expect(msg.tool_calls[0].function.name).toBe("bash");
+        expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      }
+    });
+
+    it(`runs the corrected copy of a restated call when the correction is in a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const cmd = (grep: string) => `cd /tmp/proj && rm logs/a.txt && for f in logs/*.txt; do mv "$f" "\${f%.txt}.log"; done && ls logs; grep -n '${grep}' index.html`;
+      const said = "```reply\nOops, that closing fence is wrong. Here is the same command, correctly formatted:\n```";
+      const msg = await ask(["```bash\n" + cmd("href\\|src") + "</bash>\n```\n\n" + said + "\n\n```bash\n" + cmd("href") + "\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe(cmd("href"));
+    });
+
+    // The first copy has no native markup, so the sentence in the reply block is the
+    // only sign of a correction. The parser reads the calls without that block, and
+    // reads the block for this one comparison (hyp §69 F193).
+    it(`runs the corrected copy when only the reply block between the two copies says it is one, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const cmd = (grep: string) => `cd /tmp/proj && rm logs/a.txt && for f in logs/*.txt; do mv "$f" "\${f%.txt}.log"; done && ls logs; grep -n '${grep}' index.html`;
+      const copies = (between: string) => "```bash\n" + cmd("href\\|src") + "\n```\n\n" + between + "\n\n```bash\n" + cmd("href") + "\n```";
+      const said = "```reply\nOops, that pattern is wrong. Here is the same command, correctly formatted:\n```";
+      const commands = (msg: any) => msg.tool_calls.map((call: any) => JSON.parse(call.function.arguments).command);
+      expect(commands(await ask([copies(said)], stream))).toEqual([cmd("href")]);
+      // With M365_ALLOW_MULTI_TOOL too: one call, and not both copies.
+      vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+      expect(commands(await ask([copies(said)], stream))).toEqual([cmd("href")]);
+      vi.stubEnv("M365_ALLOW_MULTI_TOOL", "");
+      // After 328 characters of prose, or a heading, two calls would be a document. The two copies are one call.
+      const plan = "The logs are plain text, so the viewer can read them once they are renamed. Two of the files are empty "
+        + "and can go. Next I'll rename the rest to `.log`, delete the two empty ones, and point the index page at the "
+        + "local copies, keeping a backup of the page first so the change is easy to undo if anything looks wrong.";
+      let msg = await ask([plan + "\n\n" + copies(said)], stream);
+      expect(commands(msg)).toEqual([cmd("href")]);
+      expect(msg.content).toBe(plan);
+      msg = await ask(["## Renaming the logs\n\n" + copies(said)], stream);
+      expect(commands(msg)).toEqual([cmd("href")]);
+      // The plan in a reply block too, as a model that uses the tool writes it.
+      msg = await ask(["```reply\n" + plan + "\n```\n\n" + copies(said)], stream);
+      expect(commands(msg)).toEqual([cmd("href")]);
+      expect(msg.content).toBe(plan);
+      // A block that names no correction leaves two calls, and the first one is passed on, as for prose.
+      expect(commands(await ask([copies("```reply\nThen the same for the index page:\n```")], stream))).toEqual([cmd("href\\|src")]);
+    });
+
+    it(`doesn't tell the model that the corrected copy never ran, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const said = "```reply\nOops, that closing fence is wrong. Here is the same command, correctly formatted:\n```";
+      const pool = new SessionPool();
+      const messages: any[] = [{ role: "user", content: `list the files ${Math.random()}` }];
+      const request = () => handleChatCompletion(ChatCompletionRequest.parse({ model: "gpt-5.6-think-deeper", stream: false, tools, messages }), pool);
+      scripted.queue = [{ fullText: "```bash\nls -la\n```\n\n" + said + "\n\n```bash\nls -la\n```" }, { fullText: "Done." }];
+      const calls = (await (await request()).json()).choices[0].message.tool_calls;
+      expect(calls).toHaveLength(1);
+      messages.push({ role: "assistant", content: null, tool_calls: calls });
+      messages.push({ role: "tool", tool_call_id: calls[0].id, content: "a.txt" });
+      await request();
+      // Two calls would make the next prompt open with "(Note: only the first of the 2 tool calls in your previous reply was run".
+      expect(scripted.texts.at(-1)).toContain("a.txt");
+      expect(scripted.texts.at(-1)).not.toContain("(Note:");
+    });
+
+    describe(`the next request's note, and the text beside the call, for the call that was passed on (hyp §69 F193, F194), stream=${stream}`, () => {
+      const tail = "This lists the files of the project so that the next step can read the ones that matter, and it prints each name on a "
+        + "line of its own with its size and date.";
+      const AFTER = "(Note: only the tool call in your previous reply was acted on; anything you wrote after it was written before its result existed.";
+      const ASKED = "(Note: the tool block that the last note asked about was not run. ";
+      // An answer's sample holds a tool block, more of the answer follows it, and a call stands after the block: for
+      // the fence scanner alone the example is the reply's first tool block, and the proxy asks about it.
+      const sample = "```reply\nA fenced block looks like this:\n\n```\n```bash\necho example\n```\n```\n\n" + tail + "\n```\n\n```bash\nls\n```";
+      const declined = "That block was an example in my answer. I did not mean to run it.";
+
+      /** One request with the upstream turns `replies`, and then the request that carries the result of the call
+       *  that it returned: the first response's message, and the second request's prompt. */
+      async function twoRequests(replies: string[], count = 1): Promise<{ first: any; prompt: string }> {
+        const pool = new SessionPool();
+        const messages: any[] = [{ role: "user", content: `list the files ${Math.random()}` }];
+        const request = (streamed: boolean) => handleChatCompletion(ChatCompletionRequest.parse({ model: "gpt-5.6-think-deeper", stream: streamed, tools, messages }), pool);
+        scripted.queue = [...replies, "Done."].map(fullText => ({ fullText }));
+        const before = scripted.texts.length;
+        const response = await request(stream);
+        const first = stream ? await streamed(response) : (await response.json()).choices[0].message;
+        expect(scripted.texts.length - before).toBe(replies.length);
+        expect(first.tool_calls).toHaveLength(count);
+        const calls = first.tool_calls.map((call: any) => ({ id: call.id, type: "function", function: call.function }));
+        messages.push({ role: "assistant", content: first.content, tool_calls: calls });
+        for (const call of calls) messages.push({ role: "tool", tool_call_id: call.id, content: "a.txt" });
+        await request(false);
+        expect(scripted.texts.length - before).toBe(replies.length + 1);
+        expect(scripted.texts.at(-1)).toContain("a.txt");
+        return { first, prompt: scripted.texts.at(-1)! };
+      }
+      const command = (message: any): string => JSON.parse(message.tool_calls[0].function.arguments).command;
+
+      beforeEach(() => vi.stubEnv("M365_INJECT_REPLY_TOOL", "1"));
+
+      it("says which block ran when the model answers the proxy's question without a call", async () => {
+        const { first, prompt } = await twoRequests([sample, declined]);
+        expect(scripted.texts.at(-2)).toContain("it could be a call, or a part of the text in your ```reply block");
+        // The call after the block is passed on, with the sentence ahead of it. Nothing follows that call: the text
+        // after the scanner's first tool block, which is the example, is not what the note measures.
+        expect(command(first)).toBe("ls");
+        expect(first.content).toBe(tail);
+        expect(prompt.startsWith(ASKED + "The tool call in your reply before that note was run. Here is the real output of that call:)")).toBe(true);
+        expect(prompt).not.toContain("anything you wrote after it");
+        expect(prompt).not.toContain("your previous reply");
+      });
+
+      it("counts the calls and the text after the call in the reply before the question", async () => {
+        let { first, prompt } = await twoRequests([sample + "\n\n```bash\npwd\n```", declined]);
+        expect(command(first)).toBe("ls");
+        expect(prompt.startsWith(ASKED + "Only the first of the 2 tool calls in your reply before that note was run; the other one was not. Here is")).toBe(true);
+        // One sentence and the sample in the block, the call, and then 157 characters.
+        const short = "```reply\nA fenced block looks like this:\n\n```\n```bash\necho example\n```\n```\n```\n\n```bash\nls\n```\n\n" + tail;
+        ({ first, prompt } = await twoRequests([short, declined]));
+        expect(command(first)).toBe("ls");
+        expect(first.content).toBe("A fenced block looks like this:");
+        expect(prompt.startsWith(ASKED + "Only the tool call in your reply before that note was acted on; anything you wrote after it was written")).toBe(true);
+      });
+
+      it("keeps the text ahead of the reply's own call when the answer sends that call again", async () => {
+        // The answer sends the call that stood after the block: its lead-in is the sentence ahead of it.
+        let { first, prompt } = await twoRequests([sample, "The sample was an example. This is the call that I meant:\n\n```bash\nls\n```"]);
+        expect(command(first)).toBe("ls");
+        expect(first.content).toBe(tail);
+        expect(prompt).not.toContain("(Note:");
+        // The answer sends the block that the question was about: its lead-in is the text ahead of that block.
+        ({ first, prompt } = await twoRequests([sample, "```bash\necho example\n```"]));
+        expect(command(first)).toBe("echo example");
+        expect(first.content).toBe("A fenced block looks like this:");
+        expect(prompt).not.toContain("(Note:");
+      });
+
+      it("reports the invented result despite an earlier tag before the call", async () => {
+        const reply = "Results use <tool_response>.\n\n```reply\nListing files.\n```\n\n```bash\nls\n```\n<tool_response>invented";
+        const { first, prompt } = await twoRequests([reply]);
+        expect(command(first)).toBe("ls");
+        expect(prompt).toContain("including the <tool_response> you wrote yourself, did not happen");
+      });
+
+      it("finds the call after a block with words on its opening line", async () => {
+        // The scanner reads that line as prose and finds no call in the reply as written. The note measures the
+        // text after the call that was read.
+        const words = "```reply I'll list the files now.\nThen I'll read the ones that matter.\n```\n\n```bash\nls\n```";
+        expect((await twoRequests([words + "\n\n" + tail])).prompt.startsWith(AFTER)).toBe(true);
+        expect((await twoRequests([words + "\n\n```reply\n" + tail + "\n```"])).prompt.startsWith(AFTER)).toBe(true);
+        expect((await twoRequests([words])).prompt).not.toContain("(Note:");
+      });
+
+      it("measures the text after the call in the reply as written when the reply's first tool block is the call", async () => {
+        const said = "```reply\nI'll list the files.\n```\n\n```bash\nls\n```";
+        expect((await twoRequests([said])).prompt).not.toContain("(Note:");
+        // A block after the call is text after the call, with its fence lines, as in the reply as written.
+        expect((await twoRequests([said + "\n\n```reply\n" + tail + "\n```"])).prompt.startsWith(AFTER)).toBe(true);
+        expect((await twoRequests([said + "\n\n" + tail])).prompt.startsWith(AFTER)).toBe(true);
+        // So is a block after the call that never closed and holds a sample between bare fences: 127 characters,
+        // of which the text that the calls are read in has 41.
+        const open = "```bash\nls\n```\n\n  ```reply\n  The listing will look like this:\n  ```\nSure: ```reply\nfile1.txt and file2.txt, each on a line of its own.\nThat is all.\n```";
+        expect((await twoRequests([open])).prompt.startsWith(AFTER)).toBe(true);
+        // A result in a block after the call: the handler's reading makes no cut there, and the note still
+        // says that the model wrote a result itself, as it does without the reply tool.
+        const wroteResult = await twoRequests(["```bash\nls\n```\n\n```reply\n<tool_response tool=\"bash\">\nfile1\n</tool_response>\nThe files are listed.\n```"]);
+        expect(wroteResult.prompt.startsWith("(Note: only the first tool call in your previous reply was actually run. Everything you wrote after it, including the <tool_response> you wrote yourself, did not happen.")).toBe(true);
+        // A reply that the proxy doesn't ask about, though it is a document without the reply tool and has no call
+        // there: both readings have the same first tool block. The call is passed on in one turn, and the note is
+        // the one for a model's last reply.
+        const example = "```reply\nA fenced block looks like this:\n\n```\n```bash\necho example\n```\n```\n\n" + tail + "\n\n" + tail + "\n```";
+        const unasked = await twoRequests([said + "\n\n" + example]);
+        expect(command(unasked.first)).toBe("ls");
+        expect(unasked.prompt.startsWith(AFTER)).toBe(true);
+        // With the example ahead of the call, the reply is asked about, whether it is a document without the
+        // reply tool (the text after the call makes it one) or not: for the count the first tool block of that
+        // reading is in the block, and a call that the count took into a block has the same fence lines.
+        const asked = await twoRequests([sample + "\n\n" + tail, "The sample was an example. This is the call that I meant:\n\n```bash\nls\n```"]);
+        expect(scripted.texts.at(-2)).toContain("it could be a call, or a part of the text in your ```reply block");
+        expect(command(asked.first)).toBe("ls");
+        expect(asked.first.content).toBe(tail);
+        // When the model answers the question without a call, the reply that is a document without the reply tool
+        // goes out as text: a request without the option runs nothing of it, so the call after the block is not
+        // passed on either.
+        const pool = new SessionPool();
+        scripted.queue = [sample + "\n\n" + tail, declined].map(fullText => ({ fullText }));
+        const response = await handleChatCompletion(ChatCompletionRequest.parse({ model: "gpt-5.6-think-deeper", stream, tools, messages: [{ role: "user", content: `list the files ${Math.random()}` }] }), pool);
+        const text = stream ? await streamed(response) : (await response.json()).choices[0].message;
+        expect(text.tool_calls ?? []).toHaveLength(0);
+        expect(text.content).toBe("A fenced block looks like this:\n\n```\n```bash\necho example\n```\n```\n\n" + tail + "\n\n```bash\nls\n```\n\n" + tail);
+        // Without the text after the call the reply is no document there: the example is that reading's call, and
+        // after an answer without a call the call after the block is passed on.
+        const kept = await twoRequests([sample, declined]);
+        expect(command(kept.first)).toBe("ls");
+        expect(kept.prompt.startsWith(ASKED)).toBe(true);
+        // With the option off the reply is read with the fence scanner alone.
+        vi.stubEnv("M365_INJECT_REPLY_TOOL", "");
+        const off = await twoRequests([sample]);
+        expect(command(off.first)).toBe("echo example");
+        expect(off.prompt.startsWith("(Note: only the first of the 2 tool calls in your previous reply was run; the other one was not. Anything you wrote after it")).toBe(true);
+      });
+
+      it("counts only prose after the last call passed on when reporting a batch", async () => {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+        const first = "```bash\nls\n```";
+        const last = "```bash\necho " + "x".repeat(130) + "\n```";
+        const batch = first + "\n\n" + last;
+        expect((await twoRequests([batch], 2)).prompt).not.toContain("(Note:");
+        expect((await twoRequests([first + "\n\n```bash\npwd\n```\n\n" + last], 3)).prompt).not.toContain("(Note:");
+        const fabricated = await twoRequests([batch + "\n\n<tool_response tool=\"bash\">invented</tool_response>"], 2);
+        expect(fabricated.prompt).toContain("the tool calls in your previous reply were actually run");
+        expect(fabricated.prompt).toContain("the <tool_response> you wrote yourself");
+        const withProse = await twoRequests([batch + "\n\n" + tail], 2);
+        expect(withProse.prompt).toContain("only the tool calls in your previous reply were acted on");
+
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", "0");
+        const dropped = await twoRequests([batch]);
+        expect(dropped.prompt).toContain("only the first of the 2 tool calls");
+        expect(dropped.prompt).not.toContain("Anything you wrote after it");
+        const between = await twoRequests([first + "\n\n" + tail + "\n\n" + last]);
+        expect(between.prompt).toContain("Anything you wrote after it");
+      });
+
+      it("counts both calls of a reply whose second call is in a block that never closed, for an off value of M365_ALLOW_MULTI_TOOL (#197)", async () => {
+        // A call, and then a block that never closed with a tool block in its lines. The handler's reading has two
+        // calls and passes on the first. Where every call is passed on, the reply is read as without the reply
+        // tool, which has the first call alone, and the note then counts one call.
+        const open = "```bash\nls\n```\n```reply Here is what a cut result looks like, and the command that printed it:\n"
+          + "````markdown\n# Title\n```\n```bash\nrm -rf dist\n```\nDon't run it yet.";
+        for (const value of ["0", "false", "off", "no"]) {
+          vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+          const { first, prompt } = await twoRequests([open]);
+          expect(command(first)).toBe("ls");
+          expect(prompt.startsWith("(Note: only the first of the 2 tool calls in your previous reply was run; the other one was not.")).toBe(true);
+        }
+        for (const value of ["true", "on", "yes"]) {
+          vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+          const { first, prompt } = await twoRequests([open]);
+          expect(command(first)).toBe("ls");
+          expect(prompt.startsWith(AFTER)).toBe(true);
+        }
+      });
+    });
+
+    describe(`a quoted tag, a document in a block, a later call and a question whose turn moved (hyp §69 F193, F194), stream=${stream}`, () => {
+      const commands = (message: any): string[] => (message.tool_calls ?? []).map((call: any) => JSON.parse(call.function.arguments).command);
+      const quoted = "<tool_response tool=\"bash\">\nfile1\nfile2\n</tool_response>";
+
+      beforeEach(() => vi.stubEnv("M365_INJECT_REPLY_TOOL", "1"));
+
+      it("doesn't cut an answer at a tag that it quotes in a sample, and runs no example of it", async () => {
+        // The answer shows a call and its result in a sample between bare fences. Ahead of the tag the block has
+        // one bare fence, the sample's opening one: counted there alone, the block ends at it, the example is a
+        // call ahead of the tag, and the reply is cut at the tag with the example passed on.
+        const words = "```reply Here is how it looks\n```\n```bash\nls\n```\n" + quoted + "\n```\nThat is the listing.\n```";
+        let msg = await ask([words], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe("Here is how it looks\n```\n```bash\nls\n```\n" + quoted + "\n```\nThat is the listing.");
+        // Four examples in the sample: without the reply tool the cut reply is a document.
+        msg = await ask(["```reply\nHere:\n```\n```bash\na\n```\n```bash\nb\n```\n```bash\nc\n```\n```bash\nd\n```\n" + quoted + "\n```\nDone.\n```"], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content.endsWith(quoted + "\n```\nDone.")).toBe(true);
+        // One example: without the reply tool it is a call, so the proxy asks, and the answer goes out whole.
+        msg = await ask(["```reply\nHere is how it looks:\n```\n```bash\nls\n```\n" + quoted + "\n```\nThat is the listing.\n```", "That block was an example."], stream);
+        expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe("Here is how it looks:\n```\n```bash\nls\n```\n" + quoted + "\n```\nThat is the listing.");
+        // A call that the model made, and then its own result: cut at the tag, as without the reply tool.
+        msg = await ask(["```reply\nI'll list the files.\n```\n\n```bash\nls\n```\n" + quoted + "\n\nThe files are listed."], stream);
+        expect(commands(msg)).toEqual(["ls"]);
+        expect(msg.content).toBe("I'll list the files.");
+      });
+
+      it("reads the opening paragraph of an answer for the give-up checks when it is a document without the reply tool", async () => {
+        vi.stubEnv("M365_NO_CONFAB_RETRY", "");
+        const setup = (sentence: string) => "```reply\n# Setup\n\n" + sentence + " Install it:\n```\n```bash\nnpm install\n```\n```\nThen run it:\n```\n```bash\nnpm test\n```\n```\nThat is all.\n```";
+        // Two samples with a tool block each: a document without the reply tool, whose opening paragraph alone is
+        // read there. Read whole, the answer would get a forcing retry for a sentence of the document.
+        for (const sentence of ["The script has been updated to count words.", "If you can't access the registry, use a mirror."]) {
+          const msg = await ask([setup(sentence)], stream);
+          expect(msg.tool_calls ?? []).toHaveLength(0);
+          expect(msg.content).toContain(sentence);
+          expect(msg.content.endsWith("That is all.")).toBe(true);
+        }
+        // A give-up in the opening paragraph is one.
+        const gaveUp = "```reply\nI can't access your files, so please paste them here.\n\n## Setup\n```\n```bash\nnpm install\n```\n```\nThen run it:\n```\n```bash\nnpm test\n```\n```\nThat is all.\n```";
+        expect(commands(await ask([gaveUp, "```bash\nls\n```"], stream))).toEqual(["ls"]);
+        // An answer whose examples are blocks with a language name is no document without the reply tool: it is read whole.
+        const nested = "```reply\n# Setup\n\nThe script has been updated to count words. Install it:\n```bash\nnpm install\n```\nThen run it:\n```bash\nnpm test\n```\nThat is all.\n```";
+        expect(commands(await ask([nested, "```bash\nls\n```"], stream))).toEqual(["ls"]);
+      });
+
+      it("keeps the calls ahead of the one in question when the model answers with a call (M365_ALLOW_MULTI_TOOL)", async () => {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+        // The second call reads two ways, and the first one reads one way. The question says that nothing ran.
+        const reply = "```bash\nls\n```\n\n```reply\nAnd then:\n```\n```bash\npwd\n```\n```\ndone\n```";
+        expect(commands(await ask([reply, "```bash\npwd\n```"], stream))).toEqual(["ls", "pwd"]);
+        expect(commands(await ask([reply, "```bash\nls\n```\n\n```bash\npwd\n```"], stream))).toEqual(["ls", "pwd"]);
+        expect(commands(await ask([reply, "That block was an example."], stream))).toEqual(["ls"]);
+        // A result that the model wrote in a block after its first call ends what is passed on, as it does without
+        // the reply tool: the call after it stays out.
+        const wrote = "```bash\nls\n```\n\n```reply\n<tool_response tool=\"bash\">\nfile1\n</tool_response>\nNow the directory.\n```\n\n```bash\npwd\n```";
+        expect(commands(await ask([wrote], stream))).toEqual(["ls"]);
+      });
+
+      it("passes on the fresh conversation's reply when the question's turn was re-sent there", async () => {
+        const sample = "```reply\nHere is how it looks:\n```\n```bash\necho example\n```\n```\nNow the real one.\n```\n\n```bash\nls\n```";
+        const disengaged = { fullText: "", messageType: "Disengaged" };
+        // The fresh conversation doesn't hold the first reply: a call of it would get its result there.
+        let msg = await ask([sample, disengaged, "Third reply, in prose."], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe("Third reply, in prose.");
+        msg = await ask([sample, disengaged, "I'll print the directory.\n\n```bash\npwd\n```"], stream);
+        expect(commands(msg)).toEqual(["pwd"]);
+        expect(msg.content).toBe("I'll print the directory.");
+        // In the conversation that holds it, an answer without a call leaves the first reply's call.
+        msg = await ask([sample, "That block was an example."], stream);
+        expect(commands(msg)).toEqual(["ls"]);
+        expect(msg.content).toBe("Now the real one.");
+      });
+    });
+
+    describe(`a call that the count alone has, a tilde block and a result that the model wrote (hyp §69 F192, F194), stream=${stream}`, () => {
+      const commands = (message: any): string[] => (message.tool_calls ?? []).map((call: any) => JSON.parse(call.function.arguments).command);
+      const QUESTION = "it could be a call, or a part of the text in your ```reply block";
+      const declined = "That block was an example in my answer. I did not mean to run it.";
+
+      beforeEach(() => vi.stubEnv("M365_INJECT_REPLY_TOOL", "1"));
+
+      it("doesn't run an example from a tilde block that follows a reply block", async () => {
+        // The tilde block holds two bare backtick fences and then a tool block. Counted as the reply block's own, the
+        // two fences end that block inside the tilde block, and the tool block after them is a call.
+        const guide = "~~~\nInstall:\n\n```\nnpm install\n```\n\nRemove the old build:\n\n```bash\nrm -rf dist\n```\n~~~";
+        for (const off of ["", "1"]) {
+          vi.stubEnv("M365_NO_FENCE_RETRY", off);
+          const msg = await ask(["```reply\nHere is the guide. Don't run anything yet.\n```\n\n" + guide], stream);
+          expect(msg.tool_calls ?? []).toHaveLength(0);
+          expect(msg.content).toBe("Here is the guide. Don't run anything yet.\n\n" + guide);
+        }
+        // A second block that is written with tildes holds its backtick samples too.
+        const msg = await ask(["```reply\nThe command lists the files.\n```\n\n~~~reply\nSummary.\n```\nfirst sample\n```\nThen:\n\n```sh\nls /tmp/x\n```\nDone.\n~~~"], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe("The command lists the files.\n\nSummary.\n```\nfirst sample\n```\nThen:\n\n```sh\nls /tmp/x\n```\nDone.");
+      });
+
+      it("reads a tilde block that never closed as without the reply tool: it asks, and passes no call of the count's on", async () => {
+        // The tilde block opens on the line after the reply block's fence and has no closing fence, so its backtick
+        // fences are counted, and the count has `rm -rf dist` as a call after the block. No reading of the fence
+        // scanner has that call: it asks about the tool block.
+        const guide = "~~~\nInstall:\n\n```\nnpm install\n```\n\n```bash\nrm -rf dist\n```";
+        const open = "```reply\nHere is the guide.\n```\n" + guide;
+        let msg = await ask([open, declined], stream);
+        expect(scripted.texts.at(-1)).toContain("it was inside a ~~~ block that was never closed");
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(open);
+        msg = await ask([open, "```bash\nls\n```"], stream);
+        expect(commands(msg)).toEqual(["ls"]);
+        vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+        msg = await ask([open], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(open);
+        // With a blank line after the reply block's fence the block ends at that fence, and the count has no
+        // call: the same question, and the answer goes out with the block's text in the block's place.
+        vi.stubEnv("M365_NO_FENCE_RETRY", "");
+        const spaced = "```reply\nHere is the guide.\n```\n\n" + guide;
+        msg = await ask([spaced, declined], stream);
+        expect(scripted.texts.at(-1)).toContain("it was inside a ~~~ block that was never closed");
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe("Here is the guide.\n\n" + guide);
+      });
+
+      it("ends a block at its fence when a blank line follows: the text after it stands beside the block", async () => {
+        // `claude-sonnet`, Dec 13: one paragraph in the block, then a sentence, a sample between bare fences,
+        // a sentence and the call. Counted to its last bare fence, the block would end at the sample's closing
+        // fence, and the text beside the call would be the sample's lines and the last sentence.
+        const sample = "```\na3f9c12 Fix typo in README\n8e21b04 Add word frequency feature\n```";
+        const said = "`git log --oneline -5` prints the five most recent commits.";
+        const live = "```reply\n" + said + "\n```\n\nHere's what the output looks like:\n\n" + sample + "\n\nNow let me run it in your project:\n\n```bash\ngit log --oneline -5\n```";
+        for (const off of ["", "1"]) {
+          vi.stubEnv("M365_NO_FENCE_RETRY", off);
+          const msg = await ask([live], stream);
+          expect(commands(msg)).toEqual(["git log --oneline -5"]);
+          expect(msg.content).toBe("Now let me run it in your project:");
+        }
+        vi.stubEnv("M365_NO_FENCE_RETRY", "");
+        // The same answer without a call: the sample keeps its two fences.
+        const answer = "```reply\n" + said + "\n```\n\nHere's what the output looks like:\n\n" + sample + "\n\nThe first column is the commit's hash.";
+        let msg = await ask([answer], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(said + "\n\nHere's what the output looks like:\n\n" + sample + "\n\nThe first column is the commit's hash.");
+        // A call whose opener follows prose on its line, after the block and a blank line: one turn.
+        msg = await ask(["```reply\nI'll list the files.\n```\n\nRunning it: ```bash\nls\n```"], stream);
+        expect(commands(msg)).toEqual(["ls"]);
+        expect(msg.content).toBe("I'll list the files.\n\nRunning it:");
+        // Without the blank line the count takes that line and the call's closing fence into the block, and the proxy asks.
+        msg = await ask(["```reply\nI'll list the files.\n```\nRunning it: ```bash\nls\n```", "```bash\nls\n```"], stream);
+        expect(scripted.texts.at(-1)).toContain(QUESTION);
+        expect(commands(msg)).toEqual(["ls"]);
+        expect(msg.content).toBe("I'll list the files.\nRunning it:");
+      });
+
+      it("asks about the call after a block with words on its opening line when a sample follows that call", async () => {
+        // A sentence, the first call on the line after the block, a sample and a second call. The count takes the
+        // first call and the sample into the block. As written, the scanner reads the opening line as prose and has
+        // no call. With the words on their own line it has the first call: passed on unasked, the second command
+        // would run without the first.
+        const write = "cat > app.conf <<'EOF'\nport=8080\nEOF";
+        const reply = "```reply I'll write the config and then check it.\n```\n```bash\n" + write + "\n```\n```\n(no output expected)\n```\n\n```bash\ncat app.conf\n```";
+        let msg = await ask([reply, "```bash\n" + write + "\n```"], stream);
+        expect(scripted.texts.at(-1)).toContain(QUESTION);
+        expect(commands(msg)).toEqual([write]);
+        expect(msg.content).toBe("I'll write the config and then check it.");
+        // The model declines: the reading without the reply tool passes on no call of this reply, so none is run.
+        msg = await ask([reply, declined], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe("I'll write the config and then check it.\n```\n```bash\n" + write + "\n```\n```\n(no output expected)\n\n```bash\ncat app.conf\n```");
+        // Where the proxy can't ask, the reply goes out as a request without the option gets it.
+        vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+        msg = await ask([reply], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(reply);
+      });
+
+      it("passes on the call after a block with words on its opening line in one turn when the scanner has it too", async () => {
+        const msg = await ask(["```reply I'll run it now.\n```\n```bash\necho first\n```\n<tool_response>\n```\nout\n```\n</tool_response>\n\n```bash\necho second\n```"], stream);
+        expect(commands(msg)).toEqual(["echo first"]);
+        expect(msg.content).toBe("I'll run it now.");
+      });
+
+      it("passes on no call from the lines of a block that never closed, unless the reading without the reply tool has it", async () => {
+        // The count skips the result element with its one fence, so the block never closed. The scanner ends the
+        // block at that fence and reads the tool block after it as a call. Without the reply tool the opening line
+        // is prose and the fence opens a block that holds the tool block: the proxy asks about it, there and here.
+        const said = "```reply Here is what a cut result looks like, and the command that printed it:\n";
+        const cut = said + "<tool_response tool=\"bash\">\n```\n</tool_response>\n```bash\nrm -rf dist\n```\nDon't run it yet.";
+        let msg = await ask([cut, declined], stream);
+        expect(scripted.texts.at(-1)).toContain("it was inside a ``` block that was never closed");
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(cut);
+        // The bare fence after a longer opener that never closed ends the block for the scanner too. Without the
+        // reply tool that reply is text, and no question follows it.
+        const longer = said + "````markdown\n# Title\n```\n```bash\nrm -rf dist\n```\nDon't run it yet.";
+        msg = await ask([longer], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(longer);
+        // A block without words on its opening line: the second example has the first one's command, which the
+        // reading without the reply tool has in its document, and that reading passes on no call.
+        const twice = "```reply\n```\n```bash\nnpm run build\n```\n```\nHere is the layout, and the command that printed it:\n````markdown\n# Title\n```\n```bash\nnpm run build\n```\n```\n";
+        msg = await ask([twice], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        // Where the proxy can't ask, the first reply is text as well.
+        vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+        msg = await ask([cut], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(cut);
+        vi.stubEnv("M365_NO_FENCE_RETRY", "");
+        // A call ahead of such a block is not from its lines: the call after a block that closed goes out, as
+        // it does when nothing follows it.
+        msg = await ask(["```reply I'll check the file first.\n```\n```bash\ncat a.txt\n```\n```reply Then I'll report back\nwhat it holds."], stream);
+        expect(commands(msg)).toEqual(["cat a.txt"]);
+        expect(msg.content).toBe("I'll check the file first.");
+        // A closer glued to a line ends a block that never closed for both readings: the call goes out.
+        msg = await ask(["```reply Listing the files now\nin this directory.```\n```bash\nls\n```"], stream);
+        expect(commands(msg)).toEqual(["ls"]);
+        expect(msg.content).toBe("Listing the files now\nin this directory.");
+        // With M365_ALLOW_MULTI_TOOL the call ahead of the block goes out alone, as without the reply tool.
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+        msg = await ask(["```bash\nls\n```\n" + longer], stream);
+        expect(commands(msg)).toEqual(["ls"]);
+      });
+
+      it("with M365_ALLOW_MULTI_TOOL, passes on a later call of its own only when a reading of the scanner has it", async () => {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+        // The count ends the block at the fence of the example that opens after prose on its line, and has the
+        // tool block after it as a second call. The reading without the reply tool has the first call alone.
+        const example = "```bash\nwc -l README.md\n```\n```reply\nHere is how the command works.\n~~~\n```\n~~~\nLine 1:  ```bash\nnpm run build\n```\nThe second form is shorter.\n```bash\nrm -rf dist\n```";
+        let msg = await ask([example], stream);
+        expect(commands(msg)).toEqual(["wc -l README.md"]);
+        // After a block with words on its opening line, that reading has no call, and the reading with those words
+        // on their own line has both calls: both go out.
+        msg = await ask(["```bash\ngit status\n```\n\n```reply That should fix it.\nLet me check the directory too.\n```\n\n```bash\npwd\n```"], stream);
+        expect(commands(msg)).toEqual(["git status", "pwd"]);
+      });
+
+      it("reads a reply with more than 64 reply blocks as it is written", async () => {
+        const blocks = (n: number) => Array.from({ length: n }, (_, i) => "```reply\nPart " + i + ".\n```").join("\n\n");
+        let msg = await ask([blocks(64)], stream);
+        expect(msg.content).toBe(Array.from({ length: 64 }, (_, i) => "Part " + i + ".").join("\n\n"));
+        msg = await ask([blocks(65)], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(blocks(65));
+        // A call after them is read as without the reply tool: a block of code and then the call.
+        msg = await ask([blocks(65) + "\n\n```bash\nls\n```"], stream);
+        expect(commands(msg)).toEqual(["ls"]);
+      });
+
+      it("ends a block at its own fence when the result that the model wrote after its call holds a fenced block", async () => {
+        // The block holds a code block, so the rule for a sentence and a call doesn't end it, and the two fences in
+        // the result would move its counted end past the call: asked about, where a request without the option
+        // gets the call in one turn.
+        const result = "<tool_response>\n# Title\n\n```\nnpm install\n```\n</tool_response>";
+        const session = "```reply\nI'll read the README. Its sections:\n```text\nintro, setup\n```\n```\n\n```bash\ncat README.md\n```\n" + result
+          + "\n\n```reply\nNow the tests.\n```\n\n```bash\nnpm test\n```\n<tool_response>\nok\n</tool_response>";
+        let msg = await ask([session], stream);
+        expect(commands(msg)).toEqual(["cat README.md"]);
+        expect(msg.content).toBe("I'll read the README. Its sections:");
+        // The same with the call on the line after the block.
+        msg = await ask(["```reply\nI'll read the README.\n```\n```bash\ncat README.md\n```\n" + result + "\n\n```bash\nnpm test\n```"], stream);
+        expect(commands(msg)).toEqual(["cat README.md"]);
+        expect(msg.content).toBe("I'll read the README.");
+        // An answer that quotes such a result in its block is still one answer.
+        const quoting = "A result can hold a fenced block:\n" + result + "\nThat is all.";
+        msg = await ask(["```reply\n" + quoting + "\n```"], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(quoting);
+        // An opening tag in one block and a closing tag in a later one are no element. Skipped as one, they take
+        // the first block's fence and the call between the blocks with them, and the proxy asks about that call.
+        const tags = "```reply\nA result starts with this line:\n<tool_response tool=\"bash\">\nI'll show one now.\n```\n\n```bash\ncat a.txt\n```\n\n```reply\nIt ends with </tool_response> on its own line.\n```";
+        msg = await ask([tags], stream);
+        expect(commands(msg)).toEqual(["cat a.txt"]);
+        expect(msg.content).toBe("A result starts with this line:\n<tool_response tool=\"bash\">\nI'll show one now.");
+      });
+
+      it("passes on no call when the model declines and another tool block stands ahead of the reply's call", async () => {
+        // An example in the answer's sample, then two calls with a sample of output between them. The count takes
+        // the first call into the block, and the proxy asks about the example. The first call reads two ways too:
+        // after an answer without a call, the second command would run without the first.
+        const reply = "```reply\nHere's how the syntax works:\n\n```\n```bash\necho example\n```\n```\n\nNow I'll run the real commands.\n```\n\n"
+          + "```bash\necho first\n```\n\n```\nexpected output\n```\n\n```bash\necho second\n```";
+        let msg = await ask([reply, declined], stream);
+        expect(scripted.texts.at(-1)).toContain(QUESTION);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content.startsWith("Here's how the syntax works:")).toBe(true);
+        expect(msg.content.endsWith("```bash\necho second\n```")).toBe(true);
+        expect(msg.content).not.toContain("```reply");
+        // The model sends the call that it meant.
+        msg = await ask([reply, "```bash\necho first\n```"], stream);
+        expect(commands(msg)).toEqual(["echo first"]);
+        // Without the sample of output both readings have the first call after the example: it is passed on.
+        msg = await ask([reply.replace("```\nexpected output\n```\n\n", ""), declined], stream);
+        expect(commands(msg)).toEqual(["echo first"]);
+      });
+
+      it("keeps the first reply's order when the answer sends an earlier call again (M365_ALLOW_MULTI_TOOL)", async () => {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+        const reply = "```reply\nTwo steps.\n```\n\n```bash\nmkdir -p build\n```\n\n```bash\ncp a.txt build/\n```\n```reply\nYou could also list it:\n```\n```bash\nls build\n```\n```\n```";
+        expect(commands(await ask([reply, "```bash\nmkdir -p build\n```"], stream))).toEqual(["mkdir -p build", "cp a.txt build/"]);
+        expect(commands(await ask([reply, "```bash\ncp a.txt build/\n```\n\n```bash\nls build\n```"], stream))).toEqual(["mkdir -p build", "cp a.txt build/", "ls build"]);
+      });
+
+      it("sends the text ahead of the block that was asked about beside the call that the model sends again", async () => {
+        const edit: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [
+          { type: "function", function: { name: "str_replace", parameters: { type: "object", properties: { path: { type: "string" }, old_str: { type: "string" }, new_str: { type: "string" } } } } },
+          { type: "function", function: { name: "read_file", parameters: { type: "object", properties: { path: { type: "string" } } } } },
+        ];
+        // The edit has no markers, and a later block holds an example that parses. Looked for in the reply with its
+        // blocks replaced by their text, the first tool block is that example, and the text ahead of it follows the edit.
+        const first = "```reply\nI'll edit the file.\n```\n\n```str_replace\npath: a.ts\nold line\nnew line\n```\n\n```reply\nThen you can verify with:\n```read_file\npath: a.ts\n```\n```";
+        const again = "```str_replace\npath: a.ts\n<<<<<<< SEARCH\nold line\n=======\nnew line\n>>>>>>> REPLACE\n```";
+        const msg = await ask([first, again], stream, edit);
+        expect(scripted.texts.at(-1)).toContain("its SEARCH/REPLACE markers are missing");
+        expect(msg.tool_calls[0].function.name).toBe("str_replace");
+        expect(msg.content).toBe("I'll edit the file.");
+      });
+
+      it("sends the answer's text ahead of a block beside the call when the answer was in the JSON form", async () => {
+        // The reply as written is one JSON object, which would go out whole as the text beside the call.
+        const first = JSON.stringify({ tool: "reply", arguments: { text: "Run:\n```bash\nls" } });
+        for (const option of ["1", ""]) {
+          vi.stubEnv("M365_INJECT_REPLY_TOOL", option);
+          const msg = await ask([first, "```bash\nls\n```"], stream);
+          expect(scripted.texts.at(-1)).toContain("its closing ``` never came on a line of its own");
+          expect(commands(msg)).toEqual(["ls"]);
+          expect(msg.content).toBe("Run:");
+        }
+      });
+    });
+
+    it(`doesn't count a reply block as a call in the document guard, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      const block = "```reply\nI'll list the files first.\n```\n";
+      const prose = "I looked at the repository layout that you described and at the way the build is wired together, and before I change "
+        + "anything I want to be sure which files are present, because the instructions mention a lint step and a test step that may or "
+        + "may not exist in this checkout, and the answer decides what I do next in this session.";
+      // One call is an action, whatever is ahead of it: 328 characters of prose, or a heading.
+      let msg = await ask([prose + "\n\n" + block + "```bash\nls -la\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("ls -la");
+      expect(msg.content).toBe(prose + "\n\nI'll list the files first.");
+      msg = await ask(["## Plan\n\nCheck the files.\n\n" + block + "```bash\nls -la\n```"], stream);
+      expect(command(msg)).toBe("ls -la");
+      // Three calls after an example block are three calls, and not four.
+      msg = await ask(["```python\nprint(1)\n```\n" + block + "```bash\nls\n```\n```bash\npwd\n```\n```bash\nwhoami\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("ls");
+      // A reply that opens with a reply block and then calls is an action, as one that opens with the call is.
+      msg = await ask([block + "```bash\nls\n```\n```bash\npwd\n```\n```bash\nwhoami\n```\n```bash\ndate\n```"], stream);
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("I'll list the files first.");
+      // A document is still one, and goes out without the block's fence lines.
+      msg = await ask([prose + "\n\n```reply\nTwo steps.\n```\n```bash\nls\n```\n```bash\npwd\n```"], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(prose + "\n\nTwo steps.\n```bash\nls\n```\n```bash\npwd\n```");
+    });
+
+    // The guard measures the reply's text with each block's text in the block's place.
+    // Measured without it, each of these replies would be an action, and its first call would be passed on (hyp §69 F193).
+    it(`takes a heading or a long text in a reply block, then two calls, for a document, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const two = "```bash\nls\n```\n\n```bash\ncat package.json\n```";
+      const long = "I looked at the repository layout that you described and at the way the build is wired together, and before I change "
+        + "anything I want to be sure which files are present, because the instructions mention a lint step and a test step that may or "
+        + "may not exist in this checkout, and the answer decides what I do next in this session. I will start with the listing and then read the manifest.";
+      for (const said of ["## Plan\n\nCheck the files.", long]) {
+        vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+        const msg = await ask(["```reply\n" + said + "\n```\n\n" + two], stream);
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(said + "\n\n" + two);
+        // The same reply written as prose, without the option: the same text, and no call.
+        vi.stubEnv("M365_INJECT_REPLY_TOOL", "");
+        const prose = await ask([said + "\n\n" + two], stream);
+        expect(prose.tool_calls ?? []).toHaveLength(0);
+        expect(prose.content).toBe(msg.content);
+      }
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // An example block ahead of the reply block, as in the notebook's row.
+      const lead = await ask(["```python\nx = 1\n```\n\n```reply\n" + long + "\n```\n\n" + two], stream);
+      expect(lead.tool_calls ?? []).toHaveLength(0);
+      expect(lead.content).toBe("```python\nx = 1\n```\n\n" + long + "\n\n" + two);
+      // A README in two blocks, with its two examples outside them: the first one is `npm install -g wordcount`.
+      const head = "# wordcount\n\nCounts the words in a text file.\n\n## Install";
+      const install = "```bash\nnpm install -g wordcount\n```";
+      const usage = "```bash\nwordcount notes.txt\n```";
+      const readme = await ask(["```reply\n" + head + "\n```\n\n" + install + "\n\n```reply\n## Usage\n```\n\n" + usage], stream);
+      expect(readme.tool_calls ?? []).toHaveLength(0);
+      expect(readme.content).toBe(head + "\n\n" + install + "\n\n## Usage\n\n" + usage);
+      // Six requests, one upstream turn each: the proxy asked about none of the replies.
+      expect(scripted.texts).toHaveLength(6);
+    });
+
+    it(`leaves a sentence in a reply block, then two calls, an action, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const two = "```bash\nls\n```\n\n```bash\ncat package.json\n```";
+      const msg = await ask(["```reply\nI'll list the files and read the manifest.\n```\n\n" + two], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      expect(msg.content).toBe("I'll list the files and read the manifest.");
+      // A heading in a block and one call: one call is an action, whatever is ahead of it.
+      const one = await ask(["```reply\n## Plan\n\nCheck the files.\n```\n\n```bash\nls\n```"], stream);
+      expect(one.tool_calls).toHaveLength(1);
+      expect(one.content).toBe("## Plan\n\nCheck the files.");
+    });
+
+    it(`doesn't ask about an example inside a reply block that closed, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const own: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [...tools!, {
+        type: "function",
+        function: { name: "str_replace", description: "Replace text in a file", parameters: { type: "object", properties: { path: { type: "string" }, old_str: { type: "string" }, new_str: { type: "string" } } } },
+      }];
+      // The example has no SEARCH/REPLACE markers, so it can't be read as a call. It isn't one.
+      const answer = "Use the tool like this:\n```str_replace\npath: a.txt\n```\nThat is all.";
+      expect((await ask(["```reply\n" + answer + "\n```"], stream, own)).content).toBe(answer);
+      expect(scripted.texts).toHaveLength(1);
+    });
+
+    it(`asks again for a call that never closed after a reply block that holds an example, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // The example parses. Read with the block's text, the check would stop at it and never reach the call after the block.
+      const first = "```reply\nI'll write the file. It will hold what this prints:\n```bash\nls\n```\n```\n```bash\ncat > a.txt <<'EOF'\nhello";
+      const msg = await ask([first, "```bash\ncat > a.txt <<'EOF'\nhello\nEOF\n```"], stream);
+      expect(scripted.texts).toHaveLength(2);
+      expect(scripted.texts[1]).toContain("couldn't be read as a tool call");
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("cat > a.txt <<'EOF'\nhello\nEOF");
+      expect(msg.content).toBe("I'll write the file. It will hold what this prints:");
+    });
+
+    // A tool block inside a block that never closed reads two ways: an example in the answer, or a
+    // call whose opening line was meant to close the block. Without the reply tool the proxy asks
+    // about it, and so it does with the tool: read as the answer without asking, a call that the
+    // model meant would not be passed on (hyp §69 F194).
+    it(`asks about a tool block in a reply block that never closed, as without the reply tool, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const reply = "```reply\nI'll list the files.\n```bash\nls -la\n```";
+      // The model sends the call again: it is passed on, with the first reply's sentence beside it.
+      let msg = await ask([reply, "```bash\nls -la\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("couldn't be read as a tool call — it was inside a ```reply block that was never closed");
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls -la");
+      expect(msg.content).toBe("I'll list the files.");
+      // The model answers that it was an example: the client gets the first reply, read as the answer.
+      msg = await ask([reply, "```reply\nThat block was an example in my answer.\n```"], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe("I'll list the files.\n```bash\nls -la\n```");
+      // With the re-ask off nothing is asked, and the reply is text, as without the reply tool.
+      vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+      msg = await ask([reply], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe("I'll list the files.\n```bash\nls -la\n```");
+    });
+
+    it(`forces a call after a completion claimed in a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      vi.stubEnv("M365_NO_CONFAB_RETRY", "");
+      const msg = await ask(["```reply\nI've updated the README with the new section.\n```", "```bash\ncat >> README.md <<'EOF'\nnew\nEOF\n```"], stream);
+      expect(scripted.texts).toHaveLength(2);
+      expect(scripted.texts[1]).toContain("You have NOT actually done that");
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("cat >> README.md <<'EOF'\nnew\nEOF");
+    });
+
+    it(`passes on M365's file markup in a reply block as the file's name, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      expect((await ask(["```reply\nThe report is in <File>notlar.docx</File>.\n```"], stream)).content).toBe("The report is in notlar.docx.");
+    });
+
+    // A tool block inside a reply block that closed is an example in the model's answer, whichever
+    // fences come before it in the block: the calls are read outside the block (hyp §69 F193).
+    // The sample's bare fence ends the ```reply block for the fence scanner, so without the reply tool
+    // the example in the sample is a call, and is passed on. The count reads it as part of the answer.
+    // The two readings differ, so the model is asked, and its answer decides (hyp §69 F194).
+    it(`asks about the example in an answer's sample, and passes on the answer when the model sends no call, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // `claude-sonnet`, Dec 2 2026, asked for the Markdown source of a code block ("Don't run anything"):
+      // the sample is between two bare fences, and the scanner ends the reply block at the first of them.
+      const sonnet = "To write a fenced code block in Markdown, wrap your code with triple backticks:\n\n```\n```bash\necho \"Hello, world!\"\n```\n```\n\nThat's the raw Markdown source you'd type.";
+      // A README in a ```markdown sample: a block that opens with a bare fence, then a tool block.
+      const readme = "A README:\n```markdown\n# T\n```\nout\n```\n\n## Test\n\n```bash\nnpm test\n```\n```\nDone.";
+      // `claude-opus-4.8`, the same day, in short: bare fences of four backticks, and a second sample with a tilde block.
+      const fences = "The fence has to be longer than any run of backticks inside it, which is why the outer one has four here. Most renderers "
+        + "also accept tildes, and a block that opens with tildes closes with tildes, so the two kinds can hold each other without any escaping at all.";
+      const opus = (between: string) => "You wrap your content between two lines of triple backticks:\n\n````\n```bash\necho \"Hello, world!\"\n```\n````\n\n"
+        + between + "A tilde fence works the same way:\n\n````\n~~~bash\necho \"Hello, world!\"\n~~~\n````\n\nWant more examples?";
+      const no = "```reply\nNo: that block is part of the source that I showed.\n```";
+      for (const answer of [sonnet, readme, opus("")]) {
+        const msg = await ask(["```reply\n" + answer + "\n```", no], stream);
+        expect(scripted.texts.at(-1)).toContain("had a ```bash block that couldn't be read as a tool call — it could be a call, or a part of the text in your ```reply block");
+        expect(msg.tool_calls ?? []).toHaveLength(0);
+        expect(msg.content).toBe(answer);
+      }
+      // With 300 characters of text, the reply is a document without the reply tool too: two tool blocks after a
+      // code fence, which that reading returns as text (`claude-opus-4.8`'s whole reply, hyp §69 F195). Both readings are text,
+      // so nothing is asked.
+      const long = opus(fences + "\n\n");
+      const msg = await ask(["```reply\n" + long + "\n```"], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(long);
+    });
+
+    it(`passes on the block that the model sends again after it was asked about a sample's example, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const sonnet = "To write a fenced code block in Markdown, wrap your code with triple backticks:\n\n```\n```bash\necho \"Hello, world!\"\n```\n```\n\nThat's the raw Markdown source you'd type.";
+      const msg = await ask(["```reply\n" + sonnet + "\n```", "```bash\necho \"Hello, world!\"\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe('echo "Hello, world!"');
+      // The text beside the call is the first reply's, up to its first fence: the answer to the note talks to the proxy.
+      expect(msg.content).toBe("To write a fenced code block in Markdown, wrap your code with triple backticks:");
+    });
+
+    it(`uses the prose before the edit missing its markers after an example (#198), stream=${stream}`, async () => {
+      const edit = { type: "function" as const, function: { name: "str_replace", parameters: { type: "object", properties: { path: { type: "string" }, old_str: { type: "string" }, new_str: { type: "string" } } } } };
+      const first = "Here is the file:\n```text\nold\n```\nI'll edit it.\n```str_replace\npath: a.ts\nold\nnew\n```";
+      const again = "```str_replace\npath: a.ts\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n```";
+      const msg = await ask([first, again], stream, [edit]);
+      expect(msg.content).toBe("I'll edit it.");
+      expect(msg.tool_calls[0].function.name).toBe("str_replace");
+    });
+
+    it(`asks about such an example when the answer's block never closed, and when the answer quotes a <tool_response>, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const no = "No: that block is part of the source that I showed.";
+      // No closing fence: the two bare fences are the sample's, and the scanner ends the block at the first.
+      const open = "You write:\n\n```\n```bash\necho hi\n```\n```\n\nThat is the source.";
+      let msg = await ask(["```reply\n" + open, no], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(open);
+      // The tag is no stop sequence for the answer: outside the block, the text before it has no call. Without
+      // the reply tool the reply ends at the tag, after the example as a call, and that reading is the one asked about.
+      const quoted = "You write:\n\n```\n```bash\nls\n```\n```\n\nand the result comes back as <tool_response tool=\"bash\">file.txt</tool_response>.";
+      msg = await ask(["```reply\n" + quoted + "\n```", no], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(quoted);
+    });
+
+    it(`asks about a call in the JSON form that an answer quotes, and doesn't run it unasked, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // Without the reply tool the object is a call, anywhere in a reply's text, and `ls` runs.
+      const answer = 'The old format was {"tool": "bash", "arguments": {"command": "ls"}} and it was removed.';
+      let msg = await ask(["```reply\n" + answer + "\n```", "```reply\nNo, I quoted the old format.\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("had a `bash` call written as JSON that couldn't be read as a tool call — it could be a call, or a part of the text in your ```reply block");
+      expect(scripted.texts.at(-1)).toContain("send it as one block: ```bash on its own line");
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(answer);
+      // With the re-ask off it can't be asked about, and the reply is read as without the reply tool.
+      vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+      msg = await ask(["```reply\n" + answer + "\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+    });
+
+    it(`keeps the words on a reply block's opening line, and the call after the block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      expect((await ask(["```reply HTTP 404 means Not Found.\nThe server found nothing at that URL.\n```"], stream)).content)
+        .toBe("HTTP 404 means Not Found.\nThe server found nothing at that URL.");
+      expect((await ask(["```reply Yes.\nSecond line."], stream)).content).toBe("Yes.\nSecond line.");
+      // For the scanner that opening line is prose, so the block's closing fence opened a block that held the call.
+      const msg = await ask(["```reply I'll list the files for you.\n```\n```bash\nls\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      expect(msg.content).toBe("I'll list the files for you.");
+      expect(scripted.texts).toHaveLength(3);
+      // A block that never closed holds the tool block for the count. For the scanner that opening line is
+      // prose and the tool block a call, which is passed on without the reply tool. So the model is asked.
+      const open = "```reply I'll list the files for you.\n```bash\nls -la\n```";
+      let msg2 = await ask([open, "```bash\nls -la\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(msg2.tool_calls).toHaveLength(1);
+      expect(msg2.content).toBe("I'll list the files for you.");
+      msg2 = await ask([open, "It was an example."], stream);
+      expect(msg2.tool_calls ?? []).toHaveLength(0);
+      expect(msg2.content).toBe("I'll list the files for you.\n```bash\nls -la\n```");
+    });
+
+    it(`passes on the call after a sentence in a reply block when text between bare fences follows it, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // The form of every live reply with a call after a reply block: no fence in the block, then a blank line.
+      const tail = "```bash\nls\n```\nOutput:\n```\nfile1\nfile2\n```";
+      const msg = await ask(["```reply\nI'll list the files.\n```\n\n" + tail], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      expect(msg.content).toBe("I'll list the files.");
+      // Without the blank line the reply has the fence lines of one answer whose sample holds the
+      // block. It reads two ways, so the model is asked, and the call that it sends is passed on
+      // with the first reply's sentence (hyp §69 F194).
+      const tight = "```reply\nI'll list the files.\n```\n" + tail;
+      let one = await ask([tight, "```bash\nls\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(one.tool_calls).toHaveLength(1);
+      expect(JSON.parse(one.tool_calls[0].function.arguments).command).toBe("ls");
+      expect(one.content).toBe("I'll list the files.");
+      // An answer without a call leaves the first reply as the count read it: one answer.
+      one = await ask([tight, "The block shows what the listing prints."], stream);
+      expect(one.tool_calls ?? []).toHaveLength(0);
+      expect(one.content).toBe("I'll list the files.\n```\n```bash\nls\n```\nOutput:\n```\nfile1\nfile2");
+    });
+
+    it(`reads a reply that reads two ways as without the reply tool when it can't ask, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      const tight = "```reply\nI'll list the files.\n```\n```bash\nls\n```\n\n```\nREADME.md\npackage.json\n```";
+      // With the re-ask off, the call that the reading without the reply tool passes on.
+      vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+      let msg = await ask([tight], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("I'll list the files.");
+      vi.stubEnv("M365_NO_FENCE_RETRY", "");
+      // The answer to the re-ask is not asked about again: when it reads two ways too, its call is passed on.
+      msg = await ask([tight, tight.replace("ls\n", "ls -la\n")], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("ls -la");
+      // The same with the reply_tool framing variant in place of the option.
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "");
+      vi.stubEnv("M365_FRAMING_VARIANT", "reply_tool");
+      msg = await ask([tight, "```bash\nls\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(command(msg)).toBe("ls");
+      // With the option off the block is a block of another language: one turn, and the call.
+      vi.stubEnv("M365_FRAMING_VARIANT", "baseline");
+      msg = await ask([tight], stream);
+      expect(command(msg)).toBe("ls");
+    });
+
+    it(`asks when the count takes the first of two calls for part of a reply block, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      // The reading without the reply tool passes on `ls`. For the count `ls` and the sample are in the block, and
+      // `pwd` is the reply's call.
+      const reply = "```reply\nI'll list the files, then print the directory.\n```\n```bash\nls\n```\n\n```\nREADME.md\n```\n\n```bash\npwd\n```";
+      let msg = await ask([reply, "```bash\nls\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("ls");
+      // An answer without a call: the first reply is passed on as the count read it, with the call outside its block.
+      msg = await ask([reply, "The first block shows the command, and the second what it prints."], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("pwd");
+    });
+
+    it(`asks about the first of two calls that the count takes into a reply block for an off value of M365_NO_FENCE_RETRY, and not for an on value (#197), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      const reply = "```reply\nI'll list the files, then print the directory.\n```\n```bash\nls\n```\n\n```\nREADME.md\n```\n\n```bash\npwd\n```";
+      // The question is on: after an answer without a call, the call that the count has outside its block is passed on.
+      for (const value of ["0", "false", "off", "no"]) {
+        vi.stubEnv("M365_NO_FENCE_RETRY", value);
+        const msg = await ask([reply, "The first block shows the command, and the second what it prints."], stream);
+        expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+        expect(command(msg)).toBe("pwd");
+      }
+      // The question is off: the reply is read as without the reply tool, which passes on `ls`, in one turn.
+      for (const value of ["true", "on", "yes"]) {
+        vi.stubEnv("M365_NO_FENCE_RETRY", value);
+        const msg = await ask([reply], stream);
+        expect(msg.tool_calls).toHaveLength(1);
+        expect(command(msg)).toBe("ls");
+      }
+    });
+
+    it(`asks about a later call that the count takes into a block only when every call is passed on, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const commands = (msg: any) => msg.tool_calls.map((call: any) => JSON.parse(call.function.arguments).command);
+      const reply = "```bash\nls\n```\n```reply\nThen the directory.\n```\n```bash\npwd\n```\n\n```\n/home/dev\n```";
+      // One call per turn: both readings pass on `ls`, so nothing is asked.
+      expect(commands(await ask([reply], stream))).toEqual(["ls"]);
+      // With M365_ALLOW_MULTI_TOOL=1 the reading without the reply tool passes on both, and the count has `pwd` in the block.
+      vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+      expect(commands(await ask([reply, "```bash\nls\n```\n\n```bash\npwd\n```"], stream))).toEqual(["ls", "pwd"]);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+    });
+
+    it(`asks about a later call that the count takes into a block for an on value of M365_ALLOW_MULTI_TOOL, and not for an off value (#197), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const commands = (msg: any) => msg.tool_calls.map((call: any) => JSON.parse(call.function.arguments).command);
+      const reply = "```bash\nls\n```\n```reply\nThen the directory.\n```\n```bash\npwd\n```\n\n```\n/home/dev\n```";
+      for (const value of ["0", "false", "off", "no"]) {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+        expect(commands(await ask([reply], stream))).toEqual(["ls"]);
+      }
+      for (const value of ["true", "on", "yes"]) {
+        vi.stubEnv("M365_ALLOW_MULTI_TOOL", value);
+        expect(commands(await ask([reply, "```bash\nls\n```\n\n```bash\npwd\n```"], stream))).toEqual(["ls", "pwd"]);
+        expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      }
+    });
+
+    it(`asks when the count takes the reply's first tool block into a block and the reply is a document without the reply tool (hyp §69 F194), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      // The reply of the test above with a heading in its block. Without the reply tool a heading and two calls are a
+      // document, which goes out as text. For the count `ls` and the sample are in the block, and `pwd` is the reply's one call, an
+      // action: passed on unasked, `pwd` would run and `ls`, which the model wrote ahead of it, would not.
+      const reply = "```reply\n## Plan\nI'll list the files, then print the directory.\n```\n```bash\nls\n```\n\n```\nREADME.md\n```\n\n```bash\npwd\n```";
+      let msg = await ask([reply, "```bash\nls\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("a ```bash block that couldn't be read as a tool call — it could be a call, or a part of the text in your ```reply block");
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("## Plan\nI'll list the files, then print the directory.");
+      // An answer without a call: without the reply tool the reply is a document, of which nothing is run, so the
+      // call that the count has outside its block is not passed on either.
+      msg = await ask([reply, "The first block shows the command, and the second what it prints."], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe("## Plan\nI'll list the files, then print the directory.\n```\n```bash\nls\n```\n\n```\nREADME.md\n\n```bash\npwd\n```");
+      // Where it can't ask, the reply is read as without the reply tool: a document, which goes out as the model wrote it.
+      vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+      msg = await ask([reply], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(reply);
+      vi.stubEnv("M365_NO_FENCE_RETRY", "");
+      // A call whose body holds a fenced block, after a block that holds one: a heredoc that writes a Markdown
+      // file. For the count the call is in the block. Passed on unasked, `npm test` would run without the change.
+      const write = "```bash\ncat >> README.md <<'EOF'\n## Usage\n\n```\nwordcount notes.txt\n```\nEOF\n```";
+      const written = "```reply\nI'll add a usage section to the README and run the tests. It shows the command:\n```text\nwordcount notes.txt\n```\n## Next\nThen the tests.\n```\n\n" + write + "\n\n```bash\nnpm test\n```";
+      msg = await ask([written, "```bash\necho '## Usage' >> README.md\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(command(msg)).toBe("echo '## Usage' >> README.md");
+      // The count's call ends in native markup, which the parser reads only where no tool block closed: the reading
+      // without the reply tool has `ls` and the heredoc, and no `pwd` to compare. The places in the reply decide:
+      // `ls` starts ahead of `pwd`.
+      const rest = "First the listing:\n\n```bash\nls\n```\n\n"
+        + "```bash\ncat > README.md <<'EOF'\n# Title\n\n```\nnpm test\n```\nEOF\n```\n\n```bash\npwd\n</invoke>";
+      const native = "```reply\n## Plan\nList the files, write the README, print the directory.\n```\n" + rest;
+      msg = await ask([native, "```bash\nls\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("## Plan\nList the files, write the README, print the directory.\nFirst the listing:");
+      // With a blank line after the block's fence the block ends there, and the count has the calls that the
+      // reading without the reply tool has. A heading and three calls are a document, as for the same reply
+      // written as prose: it goes out as text, in one turn.
+      const plan = "## Plan\nList the files, write the README, print the directory.";
+      msg = await ask(["```reply\n" + plan + "\n```\n\n" + rest], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(plan + "\n\n" + rest);
+    });
+
+    it(`returns a guide as text when the reading without the reply tool is a document with more tool blocks than the count has (hyp §69 F193, F194), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const commands = (msg: any): string[] => (msg.tool_calls ?? []).map((call: any) => JSON.parse(call.function.arguments).command);
+      // A README in two blocks, an example after each, and a sample of output between bare fences at the end. The
+      // count takes the second example and the sample into the second block, so its one call is the first
+      // example: an action for the guard, which never takes one call for a document. Without the reply tool the
+      // reply is a document with both examples.
+      const readme = "```reply\n# Guide\n\nInstall the dependencies:\n```\n```bash\nnpm install\n```\n```reply\nThen start it:\n```\n```bash\nnpm start\n```\n\nThe output is:\n```\nlistening on 3000\n```";
+      let msg = await ask([readme], stream);
+      expect(commands(msg)).toEqual([]);
+      expect(msg.content).toBe("# Guide\n\nInstall the dependencies:\n```bash\nnpm install\n```\nThen start it:\n```\n```bash\nnpm start\n```\n\nThe output is:\n```\nlistening on 3000");
+      // A sentence in place of the heading: the same reply written as prose is an action, and so is this one.
+      msg = await ask([readme.replace("# Guide\n\nInstall the dependencies:", "I'll install the dependencies.")], stream);
+      expect(commands(msg)).toEqual(["npm install"]);
+      // A guide in a block with an example in a sample, and its last example after the block. The proxy asks
+      // about the example in the sample. When the model answers without a call, nothing is run: without the reply
+      // tool the reply is a document.
+      const guide = "```reply\n# Cleanup guide\n\nLook at the build output first:\n```bash\nls dist\n```\nThe usual full cleanup, for reference:\n```\n```bash\nmake clean\n```\n```\n```\n\nTo remove only the build output:\n\n```bash\nrm -rf dist\n```";
+      msg = await ask([guide, "No, I did not mean to run anything."], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(commands(msg)).toEqual([]);
+      expect(msg.content).toBe("# Cleanup guide\n\nLook at the build output first:\n```bash\nls dist\n```\nThe usual full cleanup, for reference:\n```\n```bash\nmake clean\n```\n```\n\nTo remove only the build output:\n\n```bash\nrm -rf dist\n```");
+      // When the model sends a call, that call is passed on.
+      msg = await ask([guide, "```bash\nmake clean\n```"], stream);
+      expect(commands(msg)).toEqual(["make clean"]);
+    });
+
+    it(`asks about a later tool block that the count takes into a block of a document when every call is passed on (hyp §69 F194), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const commands = (msg: any) => msg.tool_calls.map((call: any) => JSON.parse(call.function.arguments).command);
+      const long = "This project is a small command-line tool that counts the words in a file and prints the total. It reads the file given as its first argument, splits the text on whitespace, and writes one number to standard output. The sections below describe how to install it, how to run it, and how to change its behaviour with options.";
+      // A sentence in a block, `ls`, a long text in a second block, `pwd` with a sample of its output, `whoami`.
+      // Without the reply tool the guard reads the blocks as code and their text as prose: a document. For the count `pwd` and the
+      // sample are in the second block, and the sentence ahead of `ls` makes the reply an action.
+      const reply = "```reply\nI'll list the files.\n```\n\n```bash\nls\n```\n```reply\n" + long + "\nNow the directory.\n```\n```bash\npwd\n```\n\n```\n/home/dev\n```\n\n```bash\nwhoami\n```";
+      // One call per turn: both readings have `ls` first, and it is passed on unasked.
+      expect(commands(await ask([reply], stream))).toEqual(["ls"]);
+      // With M365_ALLOW_MULTI_TOOL=1 the count's calls are `ls` and `whoami`: unasked, `whoami` would run and `pwd` would not.
+      vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
+      expect(commands(await ask([reply, "```bash\npwd\n```"], stream))).toEqual(["ls", "pwd"]);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      // An answer without a call: a document without the reply tool, of which nothing is run.
+      expect((await ask([reply, "It shows what the command prints."], stream)).tool_calls ?? []).toHaveLength(0);
+      // Where it can't ask: a document, as without the reply tool.
+      vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+      const msg = await ask([reply], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(reply);
+    });
+
+    it(`keeps its own reading of a document whose block never closed where it can't ask (hyp §69 F194), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+      // Two calls in the JSON form and a heading: a document in both readings. The reading without the reply tool
+      // would ask about the tool block inside the block that never closed. That question is its own, and not one
+      // about a tool block that the count left out: the document goes out with its blocks' text.
+      const one = "{\"tool\":\"bash\",\"arguments\":{\"command\":\"echo one\"}}";
+      const three = "{\"tool\":\"bash\",\"arguments\":{\"command\":\"echo three\"}}";
+      const rest = one + "\n\n# Notes\n\n```bash\necho two\n```\n" + three;
+      const msg = await ask(["```reply\nA sample:\n```js\nconst a = 1;\n```\n```\n\n```reply\n" + rest], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe("A sample:\n```js\nconst a = 1;\n```\n\n" + rest);
+    });
+
+    it(`reads a one-line fence beside a reply block as inline code, as beside prose (hyp §69 F194), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      // The proxy asks about a reply that is nothing but a one-line fence, and reads one beside other text as inline
+      // code. Read without its block, this reply is nothing but the fence, and the proxy would ask: one more turn.
+      let msg = await ask(["```reply\nThe command prints the working directory.\n```\n\n```bash pwd```"], stream);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe("The command prints the working directory.\n\n```bash pwd```");
+      // The question would take the place of the forcing retry for a give-up in the block.
+      vi.stubEnv("M365_NO_CONFAB_RETRY", "");
+      msg = await ask(["```reply\nI can't access your files, so please paste them here.\n```\n\n```bash pwd```", "```bash\nls\n```"], stream);
+      expect(scripted.texts.at(-1)).not.toContain("it was written on one line");
+      expect(command(msg)).toBe("ls");
+      vi.stubEnv("M365_NO_CONFAB_RETRY", "1");
+      // A reply that is nothing but the fence is asked about, with the option on too.
+      msg = await ask(["```bash pwd```", "```bash\npwd\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it was written on one line");
+      expect(command(msg)).toBe("pwd");
+    });
+
+    it(`takes a reply for a document only when it reads as one without the reply tool too, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const two = "```bash\nls\n```\n\n```bash\ncat package.json\n```";
+      // The heading is indented with its block. Measured with the block's text it is a heading, and the reply a
+      // document. As the model wrote it the line is no heading, and without the reply tool the first call is passed on.
+      const msg = await ask(["  ```reply\n  ## Plan\n  Check the files.\n  ```\n\n" + two], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      expect(msg.content).toBe("## Plan\nCheck the files.");
+    });
+
+    it(`asks again for an unreadable call after a reply block when a block between bare fences follows, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const own: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [...tools!, {
+        type: "function",
+        function: { name: "str_replace", description: "Replace text in a file", parameters: { type: "object", properties: { path: { type: "string" }, old_str: { type: "string" }, new_str: { type: "string" } } } },
+      }];
+      // Counted to its last bare fence, the reply would be one answer, and the edit without its markers would not be asked about.
+      const first = "```reply\nI'll fix it.\n```\n\n```str_replace\npath: a.txt\n```\nSample:\n```\nfoo\n```";
+      const msg = await ask([first, "```str_replace\npath: a.txt\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n```"], stream, own);
+      expect(scripted.texts).toHaveLength(2);
+      expect(scripted.texts[1]).toContain("couldn't be read as a tool call — its SEARCH/REPLACE markers are missing");
+      expect(msg.tool_calls[0].function.name).toBe("str_replace");
+      expect(JSON.parse(msg.tool_calls[0].function.arguments)).toEqual({ path: "a.txt", old_str: "a", new_str: "b" });
+      expect(msg.content).toBe("I'll fix it.");
+    });
+
+    it(`reads the first reply's reply blocks once for the text beside a call that a re-ask returned, stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // The first reply's block holds an example of a block in tildes, and the text beside the call is what follows that
+      // example. Unwrapped a second time, the example would lose its fence lines, and all of the block's text would go out.
+      const first = "```reply\nI'll write it. A tilde block looks like this:\n~~~reply\n<text>\n~~~\nNow the file.\n```\n```bash\ncat > a.txt <<'EOF'\nhello";
+      const msg = await ask([first, "```bash\ncat > a.txt <<'EOF'\nhello\nEOF\n```"], stream);
+      expect(scripted.texts).toHaveLength(2);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(msg.content).toBe("Now the file.");
+    });
+
+    it(`sends the text ahead of the call that was read when a reply block ahead of it holds an example (hyp §69 F193), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      // With the block replaced by its text, the example is a tool block of that text, ahead of the call: read there,
+      // the text beside the call would be "The edit would look like this:". Without the reply tool the sentence between
+      // the block and the call goes out.
+      let msg = await ask(["```reply\nThe edit would look like this:\n```bash\nsed -i 's/one/two/' a.txt\n```\n```\n\nThe config is in package.json.\n```bash\ncat package.json\n```"], stream);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(command(msg)).toBe("cat package.json");
+      expect(msg.content).toBe("The config is in package.json.");
+      // The block's own sentence after its example leads into the call.
+      msg = await ask(["```reply\nAn example:\n```bash\nnpm test\n```\nNow the real listing.\n```\n\n```bash\nls\n```"], stream);
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("Now the real listing.");
+      // A block whose closing fence is glued to its last line: the fence is no part of the text.
+      msg = await ask(["```reply\nI'll list the files.```\n\n```bash\nls\n```"], stream);
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("I'll list the files.");
+    });
+
+    it(`doesn't send a <tool_response> that the model wrote after its call as the text beside the call (hyp §69 F193), stream=${stream}`, async () => {
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      const command = (msg: any) => JSON.parse(msg.tool_calls[0].function.arguments).command;
+      // A block, the call directly after it and a bare fence: the count takes the call for a sample in a block that
+      // never closed, and the reading without the reply tool passes `ls` on. With the blocks replaced by their text, the
+      // first tool block is `cat file1`.
+      const reply = "```reply\nI'll list the files.\n```\n```bash\nls\n```\n```\n<tool_response tool=\"bash\">\nfile1\n</tool_response>\n\nNext I'll read it.\n\n```bash\ncat file1\n```";
+      // Asked about, and sent again: the text beside the call is the text ahead of the block that was asked about.
+      let msg = await ask([reply, "```bash\nls\n```"], stream);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("I'll list the files.");
+      // Where it can't be asked about, the reply is read as without the reply tool: the same call, and the same text.
+      vi.stubEnv("M365_NO_FENCE_RETRY", "1");
+      msg = await ask([reply], stream);
+      expect(command(msg)).toBe("ls");
+      expect(msg.content).toBe("I'll list the files.");
+      // The same reading with a sentence between the block and the call, which goes out beside the call.
+      msg = await ask(["```reply\n\n```\nI'll describe my plan and list the files.\n```bash\nls -la\n```\n```"], stream);
+      expect(command(msg)).toBe("ls -la");
+      expect(msg.content).toBe("I'll describe my plan and list the files.");
+    });
+
+    it(`gives a call in the JSON form the name of the caller's own Reply tool (hyp §69 F192), stream=${stream}`, async () => {
+      const own: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [...tools!, {
+        type: "function",
+        function: { name: "Reply", description: "Post a reply in the thread", parameters: { type: "object", properties: { to: { type: "string" }, body: { type: "string" } } } },
+      }];
+      // Under the name as the model wrote it, the call would be one to `reply`, which this client doesn't have.
+      for (const option of ["", "1"]) {
+        vi.stubEnv("M365_INJECT_REPLY_TOOL", option);
+        const msg = await ask(['{"tool":"reply","arguments":{"to":"#deploys","body":"Deployed to staging."}}'], stream, own);
+        expect(msg.tool_calls).toHaveLength(1);
+        expect(msg.tool_calls[0].function.name).toBe("Reply");
+        expect(JSON.parse(msg.tool_calls[0].function.arguments)).toEqual({ to: "#deploys", body: "Deployed to staging." });
+      }
+    });
+
+    it(`passes on a call to the caller's own Reply tool, and shows no reply tool beside it, stream=${stream}`, async () => {
+      const own: ReturnType<typeof ChatCompletionRequest.parse>["tools"] = [...tools!, {
+        type: "function",
+        function: { name: "Reply", description: "Post a reply in the thread", parameters: { type: "object", properties: { to: { type: "string" }, body: { type: "string" } } } },
+      }];
+      vi.stubEnv("M365_INJECT_REPLY_TOOL", "1");
+      // A fence's name resolves to a tool ignoring case, so the block is a call to `Reply`.
+      const msg = await ask(["```reply\nto: #deploys\n\nDeployed to staging.\n```"], stream, own);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(msg.tool_calls[0].function.name).toBe("Reply");
+      expect(JSON.parse(msg.tool_calls[0].function.arguments)).toEqual({ to: "#deploys", body: "Deployed to staging." });
+      expect(scripted.texts.at(-1)).not.toContain("```reply\n<text>");
+    });
+  }
+
+});
+
 describe("the only-the-first-call-ran note", () => {
   const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } } }];
   const NOTE = "(Note: only the first tool call in your previous reply was actually run.";
@@ -484,19 +2049,22 @@ describe("a command too long for the Windows command line", () => {
     { type: "function", function: { name: "write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } } } },
   ];
   const platform = process.platform;
-  afterEach(() => { Object.defineProperty(process, "platform", { value: platform }); });
+  afterEach(() => { Object.defineProperty(process, "platform", { value: platform }); vi.unstubAllEnvs(); });
 
-  it("is saved by the write tool, then run whole without a turn on M365", async () => {
+  it.each([false, true])("is saved by the write tool, then run whole without a turn on M365 (batch: %s)", async (batch) => {
+    if (batch) vi.stubEnv("M365_ALLOW_MULTI_TOOL", "1");
     Object.defineProperty(process, "platform", { value: "win32" });
     const command = `py - <<'EOF'\nprint(${"1+".repeat(5000)}1)\nEOF`;
     scripted.result = null;
     scripted.texts = [];
-    scripted.queue = [{ fullText: "```bash\n" + command + "\n```" }, { fullText: "Done." }];
+    const later = batch ? "\n\n```bash\necho " + "x".repeat(130) + "\n```" : "";
+    scripted.queue = [{ fullText: "```bash\n" + command + "\n```" + later }, { fullText: "Done." }];
     const pool = new SessionPool();
     const messages: any[] = [{ role: "system", content: "<cwd>\nC:/work/proj\n</cwd>" }, { role: "user", content: `long ${Math.random()}` }];
     const ask = async () => (await (await handleChatCompletion(ChatCompletionRequest.parse({ model: "claude-sonnet", stream: false, tools, messages }), pool)).json()).choices[0].message;
 
     const saved = await ask();
+    expect(saved.tool_calls).toHaveLength(1);
     expect(saved.tool_calls[0].function.name).toBe("write");
     const { path, content } = JSON.parse(saved.tool_calls[0].function.arguments);
     expect(content).toBe(`${command}\n`);
@@ -513,6 +2081,8 @@ describe("a command too long for the Windows command line", () => {
     await ask();
     expect(scripted.texts[1]).toContain(`(Note: your command was ${command.length.toLocaleString("en-US")} characters`);
     expect(scripted.texts[1]).toContain("10001");
+    if (batch) expect(scripted.texts[1]).toContain("only the first of the 2 tool calls");
+    expect(scripted.texts[1]).not.toMatch(/anything you wrote after it/i);
     expect(scripted.texts[1]).not.toContain("Successfully wrote"); // M365 never saw the write
     scripted.queue = [];
   });
@@ -719,7 +2289,7 @@ describe("M365_AVOID_THROTTLING holds a turn it would have to wait too long for"
 
   it("hands run() the same wait for its reconnect's turn (#77)", async () => {
     scripted.result = null;
-    scripted.queue = [];
+    scripted.queue = [{ fullText: "Hello" }];
     scripted.awaitTurnBudgetCalls = [];
     scripted.budgetWaits = [];
     const ac = new AbortController();
@@ -857,7 +2427,7 @@ describe("which requests carry the tool agent (#41)", () => {
   });
 });
 
-describe("GPT-6 Sol: agent on premium, learned fallback on non-premium (#23)", () => {
+describe("GPT-6 Sol: the agent first, and agent-less once its route has proved dead (#23)", () => {
   const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } } }];
   const DEAD = { fullText: "", result: { value: "InternalError" } };
   const CALL = { fullText: "```bash\nls\n```" };
@@ -1499,6 +3069,7 @@ describe("Opus 4.8 on an account that can't serve it (§24, §36)", () => {
     const err = (await res.json()).error;
     expect(err.code).toBe("model_route_unavailable");
     expect(err.message).toContain("premium");
+    expect(err.message).toContain("use gpt-5.5-think-deeper"); // every Claude model is refused there (§49 F146)
     expect(scripted.newConversations).toBe(0);
   }
 
@@ -1507,7 +3078,7 @@ describe("Opus 4.8 on an account that can't serve it (§24, §36)", () => {
     expect(scripted.agentFlags).toEqual([false, false, false]);
   });
 
-  it("…and on a tool request, which keeps the agent: agent-less is dead too, so there's no fallback", async () => {
+  it("…and on a tool request, which keeps the agent: agent-less was dead too, so there's no fallback", async () => {
     await deadRoute(true);
     expect(scripted.agentFlags).toEqual([true, true, true]);
   });
@@ -1773,6 +3344,10 @@ describe("Priority access (Opus 5.5, Sonnet 5.5): OutOfCredits, remembering it, 
     const res = await handleChatCompletion(body, pool);
     const text = await res.text();
     expect(text).toContain("Hello from 4.8");
+    const chunks = text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(chunks[0].model).toBe("claude-opus");
+    expect(chunks.find(c => c.choices[0]?.delta.content)?.model).toBe("claude-opus-4.8");
+    expect(chunks.at(-1).model).toBe("claude-opus-4.8");
     expect(text).not.toContain("priority access");
     expect(scripted.models).toEqual(["claude-opus", "claude-opus-4.8"]);
   });
@@ -1802,7 +3377,18 @@ describe("Priority access (Opus 5.5, Sonnet 5.5): OutOfCredits, remembering it, 
     expect(usage.x_m365_gpt61sol_weekly_remaining).toBe(69);
     expect(usage.x_m365_gpt62sol_daily_remaining).toBe(39);
     expect(usage.x_m365_gpt62sol_weekly_remaining).toBe(71);
+    expect(Object.keys(usage).filter((k) => k.includes("word"))).toEqual([]); // the map's `…Word` keys are Word's agent's
     expect(usage.x_m365_opus_daily_remaining).toBeUndefined();
+    expect(usage.x_m365_gpt63astra_daily_remaining).toBeUndefined();
+  });
+
+  it("reports GPT-6.3 Astra's allowances in usage when the map has them (§70 F196)", async () => {
+    // Both keys at 0, as a non-premium account's map had them on 2026-12-14.
+    scripted.queue = [{ fullText: "```bash\nls\n```", metering: { GPT63AstraQueryDaily: 0, GPT63AstraQueryWeekly: 0 } }];
+    const usage = (await (await send("gpt-6.3-astra")).json()).usage;
+    expect(usage.x_m365_gpt63astra_daily_remaining).toBe(0);
+    expect(usage.x_m365_gpt63astra_weekly_remaining).toBe(0);
+    expect(usage.x_m365_gpt62sol_daily_remaining).toBeUndefined();
   });
 
   it("keeps the Sonnet 5.5 and Opus walls apart", async () => {
@@ -1912,9 +3498,11 @@ describe("stopping a turn that writes its own <tool_response> (early stop)", () 
     return n;
   }
 
-  async function toolTurn(deltas: string[], withTools = true, env: Record<string, string> = {}): Promise<any> {
+  /** One tool request whose upstream turns each send `deltas`. With `answers`, only the first turn does, and
+   *  the turns after it send those texts in order. */
+  async function toolTurn(deltas: string[], withTools = true, env: Record<string, string> = {}, answers: string[] = []): Promise<any> {
     scripted.result = null;
-    scripted.queue = [];
+    scripted.queue = answers.length ? [{ fullText: deltas.join(""), deltas }, ...answers.map((fullText) => ({ fullText }))] : [];
     scripted.deltas = deltas;
     scripted.fullText = undefined;
     scripted.liveFullText = true;
@@ -1929,6 +3517,7 @@ describe("stopping a turn that writes its own <tool_response> (early stop)", () 
       for (const k of Object.keys(env)) delete process.env[k];
       scripted.liveFullText = false;
       scripted.deltas = [];
+      scripted.queue = [];
     }
   }
 
@@ -1950,6 +3539,61 @@ describe("stopping a turn that writes its own <tool_response> (early stop)", () 
     expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
   });
 
+  async function readSseMessage(response: Response) {
+    const chunks = (await response.text()).split("\n")
+      .filter((line) => line.startsWith("data: ") && line !== "data: [DONE]")
+      .map((line) => JSON.parse(line.slice(6)));
+    expect(chunks.some((chunk) => chunk.error)).toBe(false);
+    const deltas = chunks.map((chunk) => chunk.choices?.[0]?.delta).filter(Boolean);
+    return {
+      content: deltas.map((delta) => delta.content ?? "").join("") || null,
+      tool_calls: deltas.flatMap((delta) => delta.tool_calls ?? []),
+    };
+  }
+
+  it.each([
+    ["prose mention", "Results use <tool_response>.\n\n", false],
+    ["prose mention", "Results use <tool_response>.\n\n", true],
+    ["fenced example", "```text\n<tool_response>example</tool_response>\n```\n\n", false],
+    ["fenced example", "```text\n<tool_response>example</tool_response>\n```\n\n", true],
+  ] as const)(
+    "stops early and sends the fabricated-result note on the next request after an earlier %s (stream=%s)",
+    async (_label, prefix, stream) => {
+      const pool = new SessionPool();
+      const messages: any[] = [{ role: "user", content: `stop-note ${Math.random()}` }];
+      const deltas = [prefix, ...runaway];
+      scripted.result = null;
+      scripted.deltas = [];
+      scripted.fullText = undefined;
+      scripted.liveFullText = true;
+      scripted.queue = [{ fullText: deltas.join(""), deltas }, { fullText: "Done." }];
+      try {
+        const res = await handleChatCompletion(
+          ChatCompletionRequest.parse({ model: "claude-sonnet", stream, tools, messages }),
+          pool,
+        );
+        const first = stream ? await readSseMessage(res) : (await res.json()).choices[0].message;
+        expect(scripted.signals.at(-1)?.aborted).toBe(true);
+        expect(scripted.stoppedAfter).toBe(1 + deltasUntil(runaway, 2000));
+        expect(first.tool_calls).toHaveLength(1);
+        expect(JSON.parse(first.tool_calls[0].function.arguments).command).toBe("ls");
+
+        messages.push({ role: "assistant", content: first.content ?? null, tool_calls: [{ id: first.tool_calls[0].id, type: "function", function: first.tool_calls[0].function }] });
+        messages.push({ role: "tool", tool_call_id: first.tool_calls[0].id, content: "a.txt" });
+        await handleChatCompletion(
+          ChatCompletionRequest.parse({ model: "claude-sonnet", stream: false, tools, messages }),
+          pool,
+        );
+        expect(scripted.texts.at(-1)?.startsWith(
+          "(Note: only the first tool call in your previous reply was actually run. Everything you wrote after it, including the <tool_response> you wrote yourself, did not happen. Here is the real output of that first call:)",
+        )).toBe(true);
+      } finally {
+        scripted.liveFullText = false;
+        scripted.queue = [];
+      }
+    },
+  );
+
   it("stops at the tag itself under M365_EARLY_STOP_AFTER=0, even split across deltas", async () => {
     const msg = await toolTurn(short, true, { M365_EARLY_STOP_AFTER: "0" });
     expect(scripted.signals.at(-1)?.aborted).toBe(true);
@@ -1960,6 +3604,112 @@ describe("stopping a turn that writes its own <tool_response> (early stop)", () 
   it("honours another M365_EARLY_STOP_AFTER", async () => {
     await toolTurn(short, true, { M365_EARLY_STOP_AFTER: "100" });
     expect(scripted.stoppedAfter).toBe(deltasUntil(short, 100));
+  });
+
+  it("lets an answer run on that quotes a call and its result in a sample of its reply block (hyp §69 F194)", async () => {
+    // At the tag the block has one bare fence, the sample's opening one, and for the count it has ended there:
+    // the example is a call ahead of the tag. Once the sample's closing fence has arrived, the tag is inside the
+    // block. Words on the opening line: without the reply tool no call stands ahead of the tag.
+    const answer = ["```reply Here is how it looks\n```\n```bash\nls\n```\n", "<tool_res", "ponse>\nconfig.json\n</tool_response>\n```\n", ...steps(200), "That is all.\n```"];
+    const msg = await toolTurn(answer, true, { M365_INJECT_REPLY_TOOL: "1" });
+    expect(scripted.signals.at(-1)?.aborted).toBe(false);
+    expect(scripted.stoppedAfter).toBeNull();
+    expect(msg.tool_calls ?? []).toHaveLength(0);
+    expect(msg.content).toContain("invented step 199");
+    expect(msg.content.endsWith("That is all.")).toBe(true);
+    // A call of the model's after a block, and its own result: stopped 2,000 characters past the tag, as without the tool.
+    const ran = ["```reply\nI'll list the files.\n```\n\n", ...runaway];
+    const stopped = await toolTurn(ran, true, { M365_INJECT_REPLY_TOOL: "1" });
+    expect(scripted.signals.at(-1)?.aborted).toBe(true);
+    expect(scripted.stoppedAfter).toBe(deltasUntil(runaway, 2000) + 1);
+    expect(JSON.parse(stopped.tool_calls[0].function.arguments).command).toBe("ls");
+  });
+
+  it("stops a session whose invented results stand in reply blocks where a request without the option is stopped (hyp §69 F194)", async () => {
+    // Each call is followed by a block that holds its invented result. For the count, the tag of a block that
+    // closed is no stop sequence, and the tag of the block that is still open is one: the place is a later tag
+    // each time a block closes, so the turn would never be 2,000 characters past it. The earlier place of the
+    // two readings is the first tag, where the reading without the reply tool has a call ahead of it.
+    const unit = "```bash\nls\n```\n```reply\n<tool_response>\nout\n</tool_response>\nComment on the output here.\n```\n";
+    const session = unit.repeat(120).match(/[\s\S]{1,7}/g)!;
+    const first = unit.indexOf("<tool_response>");
+    let n = 0, len = 0;
+    while (len - first < 2000) len += session[n++].length;
+    expect(n).toBeLessThan(session.length);
+    const msg = await toolTurn(session, true, { M365_INJECT_REPLY_TOOL: "1" });
+    expect(scripted.signals.at(-1)?.aborted).toBe(true);
+    expect(scripted.stoppedAfter).toBe(n);
+    expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+    // The same session without the option stops at the same place.
+    await toolTurn(session);
+    expect(scripted.stoppedAfter).toBe(n);
+  });
+
+  describe("a tool block that reads two ways beside a ```reply block (hyp §69 F194)", () => {
+    // A block, the call directly after it and a bare fence: the count takes the call for the text of a block
+    // that never closed, and without the reply tool it is a call, after which the tag is a stop sequence.
+    const twoWays = ["```reply\nI'll list the files.\n```\n```bash\nls\n```\n```\n", "<tool_res", "ponse>\nconfig.json\n</tool_response>\n\n", ...steps(200)];
+    const stopsAfter = (() => {
+      let n = 0, len = 0;
+      while (len - twoWays[0].length < 2000) len += twoWays[n++].length;
+      return n;
+    })();
+
+    it("stops the turn where the reply can't be asked about, and reads it as without the reply tool", async () => {
+      const msg = await toolTurn(twoWays, true, { M365_INJECT_REPLY_TOOL: "1", M365_NO_FENCE_RETRY: "1" });
+      expect(stopsAfter).toBeLessThan(twoWays.length);
+      expect(scripted.signals.at(-1)?.aborted).toBe(true);
+      expect(scripted.stoppedAfter).toBe(stopsAfter);
+      expect(msg.tool_calls).toHaveLength(1);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      expect(msg.content).toBe("I'll list the files.");
+    });
+
+    it("stops the turn where the reply is asked about too, and then asks", async () => {
+      // Without the reply tool this turn is stopped 2,000 characters after the tag, and so it is with the
+      // tool: read with the count alone, the turn would run to its end. The fake model answers the question
+      // with the same reply: read as without the reply tool, it is a call.
+      const turns = scripted.texts.length;
+      const msg = await toolTurn(twoWays, true, { M365_INJECT_REPLY_TOOL: "1" });
+      expect(scripted.texts.length - turns).toBe(2);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(scripted.signals.at(-2)?.aborted).toBe(true);
+      expect(scripted.signals.at(-1)?.aborted).toBe(true);
+      expect(scripted.stoppedAfter).toBe(stopsAfter);
+      expect(JSON.parse(msg.tool_calls[0].function.arguments).command).toBe("ls");
+      expect(msg.content).toBe("I'll list the files.");
+    });
+
+    // An answer whose sample between bare fences holds a tool block, and that quotes a <tool_response> after
+    // it: the fence lines of the call above. Without the reply tool such a turn is stopped too, and the example is
+    // passed on as a call.
+    const quoting = (tail: number) => ["```reply\nA call looks like this:\n```\n```bash\nls\n```\n```\nand its result comes back as\n", "<tool_res", "ponse>\nconfig.json\n</tool_response>\n\n", ...steps(tail), "That is all.\n```"];
+    const NO_CALL = "I didn't mean to run anything: that block is a part of my answer.";
+
+    it("stops an answer that quotes the tag after an example, asks, and passes on what arrived of it", async () => {
+      const answer = quoting(200);
+      const turns = scripted.texts.length;
+      const msg = await toolTurn(answer, true, { M365_INJECT_REPLY_TOOL: "1" }, [NO_CALL]);
+      expect(scripted.texts.length - turns).toBe(2);
+      expect(scripted.texts.at(-1)).toContain("it could be a call, or a part of the text in your ```reply block");
+      expect(scripted.signals.at(-2)?.aborted).toBe(true);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      // The answer as far as it had arrived when the turn was stopped: 2,000 characters after the tag.
+      expect(msg.content.startsWith("A call looks like this:\n```\n```bash\nls\n```\n```\nand its result comes back as\n<tool_response>\nconfig.json")).toBe(true);
+      expect(msg.content).toContain("invented step 100");
+      expect(msg.content).not.toContain("That is all.");
+      expect(msg.content).not.toContain(NO_CALL);
+    });
+
+    it("lets such an answer run to its end when less than 2,000 characters follow the tag, and passes all of it on", async () => {
+      const answer = quoting(30);
+      const turns = scripted.texts.length;
+      const msg = await toolTurn(answer, true, { M365_INJECT_REPLY_TOOL: "1" }, [NO_CALL]);
+      expect(scripted.texts.length - turns).toBe(2);
+      expect(scripted.signals.at(-2)?.aborted).toBe(false);
+      expect(msg.tool_calls ?? []).toHaveLength(0);
+      expect(msg.content).toBe(answer.join("").slice("```reply\n".length, -"\n```".length));
+    });
   });
 
   it("doesn't stop for a tag that follows prose rather than a call", async () => {
@@ -2022,6 +3772,8 @@ describe("Claude Code and Codex behind copilot-api", () => {
 
   it("keeps the error chunk for other clients", async () => {
     scripted.queue = [];
+    scripted.deltas = [];
+    scripted.fullText = "";
     scripted.result = { value: "Throttled", errorCode: "PerUserThrottled", message: "Try again later." };
     const { content, errors } = await streamAs("OpenAI/JS 5.1.0", "throttled for pi");
     scripted.result = null;
@@ -2431,6 +4183,16 @@ describe("a turn too long for M365 to keep goes up in parts (§47)", () => {
     expect(scripted.newConversations).toBe(0);
   });
 
+  it("sends the request's reasoning_effort with the request only, not with the parts the model just acknowledges", async () => {
+    reset({ fullText: "The answer." });
+    scripted.turns = [];
+    const res = await handleChatCompletion(ChatCompletionRequest.parse({ model: "gpt-6.3-astra", messages: history(), reasoning_effort: "max" }), new SessionPool());
+    expect(await answerOf(res)).toBe("The answer.");
+    expect(scripted.turns.length).toBeGreaterThan(2);
+    for (const turn of scripted.turns.slice(0, -1)) expect(turn?.reasoningEffort).toBeUndefined();
+    expect(scripted.turns.at(-1)?.reasoningEffort).toBe("max");
+  });
+
   it("splits a follow-up too long to keep, and has the model answer the whole of it", async () => {
     const pool = new SessionPool();
     const opener = `Short opener ${Math.random()}`;
@@ -2781,21 +4543,22 @@ describe("the agent runtime backends: Cowork and Code (§48)", () => {
     expect(scripted.newConversations).toBe(fresh + 1);
   });
 
-  it("drops an idle runtime conversation half an hour after its last request, without waiting for another; Chat's stay", async () => {
-    process.env.M365_BACKENDS = "chat,cowork";
+  it("drops an idle runtime conversation half an hour after its last request, without waiting for another; Chat's and Word's stay", async () => {
+    process.env.M365_BACKENDS = "chat,cowork,word";
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     try {
       const pool = new SessionPool();
       const send = (model: string) => handleChatCompletion(ChatCompletionRequest.parse({ model, messages: [{ role: "user", content: `${model} ${Math.random()}` }] }), pool);
-      scripted.queue = [{ fullText: "a" }, { fullText: "b" }];
+      scripted.queue = [{ fullText: "a" }, { fullText: "b" }, { fullText: "c" }];
       await send("claude-sonnet");
+      await send("claude-sonnet-5.5(word)");
       await send("claude-sonnet-5.5(cowork)"); // the last request: no later one runs the pool's eviction
       const closed = runtimeClosed.length;
       await vi.advanceTimersByTimeAsync(29 * 60_000);
       expect(runtimeClosed).toHaveLength(closed);
       await vi.advanceTimersByTimeAsync(2 * 60_000);
       expect(runtimeClosed).toHaveLength(closed + 1);
-      expect(pool.size).toBe(1); // the Chat conversation, a temporary chat, stays its 24 hours
+      expect(pool.size).toBe(2); // the Chat conversation, a temporary chat, stays its 24 hours, and so does Word's, whose chat is deleted already
     } finally {
       vi.useRealTimers();
     }
@@ -3139,5 +4902,718 @@ describe("the model's chain of thought as reasoning_content", () => {
     } finally {
       delete process.env.M365_TURN_CHUNK_BYTES;
     }
+  });
+});
+
+describe("the on/off variables, read the same way everywhere (#197)", () => {
+  const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } } }];
+  const request = (over: Record<string, unknown> = {}) => ChatCompletionRequest.parse({
+    model: "claude-sonnet",
+    stream: false,
+    tools,
+    messages: [{ role: "user", content: `do it ${Math.random()}` }],
+    ...over,
+  });
+  const TWO_CALLS = "```bash\nls\n```\n\n```bash\npwd\n```";
+
+  afterEach(() => {
+    for (const name of ["M365_ALLOW_MULTI_TOOL", "M365_NO_FENCE_RETRY", "M365_NO_NARRATION", "M365_NO_REASONING", "M365_REPORT_USAGE"]) {
+      delete process.env[name];
+    }
+    scripted.queue = [];
+    scripted.texts = [];
+    scripted.reasoning = [];
+  });
+
+  it("M365_ALLOW_MULTI_TOOL=0 passes on one call, as unset does, and =true passes on both, as =1 does", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_ALLOW_MULTI_TOOL = value;
+      scripted.queue = [{ fullText: TWO_CALLS }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(msg.tool_calls).toHaveLength(1);
+    }
+    for (const value of ["1", "true", "on", "yes"]) {
+      process.env.M365_ALLOW_MULTI_TOOL = value;
+      scripted.queue = [{ fullText: TWO_CALLS }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(msg.tool_calls).toHaveLength(2);
+    }
+  });
+
+  it("M365_NO_FENCE_RETRY=0 still asks again about a call the parser couldn't read", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_NO_FENCE_RETRY = value;
+      scripted.texts = [];
+      scripted.queue = [{ fullText: "Let me look at the files.\n```bash\nls -la" }, { fullText: "```bash\nls -la\n```" }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(JSON.parse(msg.tool_calls[0].function.arguments)).toEqual({ command: "ls -la" });
+      expect(scripted.texts).toHaveLength(2);
+    }
+  });
+
+  it("M365_NO_NARRATION=false keeps what the model wrote beside the call", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_NO_NARRATION = value;
+      scripted.queue = [{ fullText: "I'll list the files.\n\n```bash\nls\n```" }];
+      const msg = (await (await respond(request())).json()).choices[0].message;
+      expect(msg.content).toBe("I'll list the files.");
+    }
+  });
+
+  it("M365_NO_REASONING=false still sends the chain of thought", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_NO_REASONING = value;
+      scripted.queue = [{ fullText: "The ball costs $0.05.", reasoning: ["Reading the question."] }];
+      const msg = (await (await respond(request({ tools: undefined }))).json()).choices[0].message;
+      expect(msg.reasoning_content).toBe("Reading the question.");
+    }
+  });
+
+  it("M365_REPORT_USAGE=false reports zeros, as =0 does", async () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_REPORT_USAGE = value;
+      scripted.queue = [{ fullText: "Hi." }];
+      const { usage } = await (await respond(request({ tools: undefined }))).json();
+      expect(usage).toMatchObject({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
+    }
+  });
+});
+
+describe("Word's agent as a backend (§78)", () => {
+  const tools = [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } } } }];
+  const CALL = { fullText: "```bash\nls\n```" };
+  const USED_UP = { fullText: "", result: { value: "OutOfCredits", errorCode: "opus_turn_limit", message: "Word's allowance for Opus55 is used up: 40 of 40 turns for the day (opus_turn_limit); the server would have answered with auto." } };
+  const CHAT_REFUSAL_TEXT = "You\u2019ve used your available priority access to the Opus model for today. You can choose another available model or wait until tomorrow to use the Opus model again.";
+  let pool = new SessionPool();
+  const opener = () => `list files ${Math.random()}`;
+  const ask = (model: string, content = opener(), extra: Record<string, unknown> = {}) =>
+    handleChatCompletion(ChatCompletionRequest.parse({ model, tools, messages: [{ role: "system", content: "sys" }, { role: "user", content }], ...extra }), pool);
+  /** The same conversation's next request: the reply to `content` was a bash call, and its result is `output`. */
+  const followUp = (model: string, content: string, output: string) =>
+    handleChatCompletion(ChatCompletionRequest.parse({
+      model, tools,
+      messages: [
+        { role: "system", content: "sys" }, { role: "user", content },
+        { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "bash", arguments: "{\"command\":\"ls\"}" } }] },
+        { role: "tool", tool_call_id: "c1", content: output },
+      ],
+    }), pool);
+
+  beforeEach(() => {
+    scripted.result = null;
+    scripted.queue = [];
+    scripted.models = [];
+    scripted.texts = [];
+    scripted.agentFlags = [];
+    officeAgentRuns.length = 0;
+    pool = new SessionPool();
+  });
+  afterEach(() => {
+    for (const name of ["M365_BACKENDS", "M365_OPUS_FALLBACK_MODEL", "M365_SONNET_FALLBACK_MODEL"]) delete process.env[name];
+    resetPriorityAccessState();
+    scripted.queue = [];
+    scripted.usedUp = null;
+  });
+
+  it("refuses a (word) ID when M365_BACKENDS doesn't list word, without sending a turn", async () => {
+    process.env.M365_BACKENDS = "chat,cowork";
+    const res = await ask("claude-opus-5.5(word)");
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatchObject({ code: "model_backend_not_enabled", param: "model" });
+    expect(officeAgentRuns).toEqual([]);
+  });
+
+  it("still answers when the account's daily turns on the `chat` backend are used up, and that backend's 429 says so", async () => {
+    const LIMIT = "You\u2019ve used your daily chat limit. Please try again tomorrow.";
+    scripted.queue = [{ fullText: LIMIT, result: { value: "OutOfCredits", message: LIMIT, errorCode: "TotalTurnDailyQuotaExhausted" } }];
+    const refused = await ask("gpt-5.5");
+    expect(refused.status).toBe(429);
+    const { code, message } = (await refused.json()).error;
+    expect(code).toBe("daily_turn_quota_exhausted");
+    expect(message).toContain("every model of the `chat` backend is refused until");
+    expect(message).toContain("Image generation still works, and so does Word's Copilot agent (the `(word)` models). Upstream said");
+    scripted.queue = [CALL];
+    expect((await ask("claude-opus-5.5(word)")).status).toBe(200);
+    expect(officeAgentRuns).toHaveLength(1);
+    // A proxy without the backend doesn't name it.
+    process.env.M365_BACKENDS = "chat";
+    expect((await (await ask("gpt-5.5")).json()).error.message).toContain("Image generation still works. Upstream said");
+  });
+
+  it("gives every (word) model the relay_answer framing, Sonnet 5.5 too, whose default on the `chat` backend is relay", async () => {
+    for (const model of ["auto(word)", "claude-sonnet-5.5(word)", "claude-opus-5.5(word)", "gpt-6.2-sol(word)", "NotInTheTable(word)"]) {
+      scripted.queue = [CALL];
+      expect((await ask(model)).status, model).toBe(200);
+      expect(officeAgentRuns.at(-1)!.text, model).toContain("Your answer to each of my messages is just a single ```bash block");
+    }
+    // On the `chat` backend the same model keeps its own default.
+    scripted.queue = [CALL];
+    await ask("claude-sonnet-5.5");
+    expect(scripted.texts.at(-1)).toContain("guide me through this from my terminal, one command at a time");
+    expect(scripted.texts.at(-1)).not.toContain("put as much as you can into one block");
+  });
+
+  it("runs a (word) ID on Word's agent: its model, no tool agent, the turn budget's wait, the request's effort, what is left of Word's allowances in usage, the ID echoed", async () => {
+    scripted.queue = [{ ...CALL, metering: { ClaudeOpusQueryDaily: 40, ClaudeOpus55QueryDailyWord: 37, ClaudeOpus55QueryWeeklyWord: 43, ClaudeSonnet55DailyWord: 78 } }];
+    const budgetCalls = scripted.awaitTurnBudgetCalls.length;
+    const res = await ask("claude-opus-5.5(word)", opener(), { reasoning_effort: "high" });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.model).toBe("claude-opus-5.5(word)");
+    expect(body.choices[0].message.tool_calls[0].function.name).toBe("bash");
+    expect(body.usage).toMatchObject({ x_m365_word_opus55_daily_remaining: 37, x_m365_word_opus55_weekly_remaining: 43, x_m365_word_sonnet55_daily_remaining: 78, x_m365_content_origin: "Word/claude-opus-5.5" });
+    expect(body.usage.x_m365_opus_daily_remaining).toBeUndefined(); // the `chat` backend's own
+    expect(body.usage.x_m365_conversation_max).toBeUndefined();
+    expect(officeAgentRuns).toEqual([expect.objectContaining({ app: "word", model: "claude-opus-5.5", useAgent: false, turn: expect.objectContaining({ reasoningEffort: "high" }) })]);
+    expect(scripted.awaitTurnBudgetCalls.length).toBe(budgetCalls + 1); // one throttle for the turns of the `chat` backend and Word's (§78 F238)
+  });
+
+  it("continues a Word conversation with what is new, and sends a long turn whole", async () => {
+    const content = `${"x".repeat(600_000)} ${Math.random()}`;
+    scripted.queue = [CALL, { fullText: "Done." }];
+    await ask("auto(word)", content);
+    const res = await followUp("auto(word)", content, "a.txt");
+    expect(res.status).toBe(200);
+    expect(officeAgentRuns).toHaveLength(2);
+    expect(officeAgentRuns[0].text.length).toBeGreaterThan(600_000); // one turn, not parts
+    expect(officeAgentRuns[1].text).toContain("a.txt");
+    expect(officeAgentRuns[1].text).not.toContain("xxxxxxxx");
+    expect(officeAgentRuns[1].conversation).toBe(officeAgentRuns[0].conversation);
+  });
+
+  describe("a client that names models of several backends", () => {
+    const FAILED = { fullText: "", messageType: "Disengaged", result: { value: "Disengaged", errorCode: "error_rai_policy_violation" } };
+    const PAIRS = [["auto(word)", "gpt-5.5"], ["gpt-5.5", "auto(word)"], ["gpt-6.2-sol(cowork)", "auto(word)"]] as const;
+    /** One session of a client: it sends its whole history with each request, and keeps it as it is when the request fails. */
+    const session = (content: string) => {
+      const messages: any[] = [{ role: "user", content }];
+      /** Ask `model`, whose turn ends as `reply`, and go on with `next`. Resolves to what was sent, and into which conversation. */
+      const ask = async (model: string, reply: string | (typeof scripted.queue)[number], next = "") => {
+        scripted.queue.push(typeof reply === "string" ? { fullText: reply } : reply);
+        const res = await handleChatCompletion(ChatCompletionRequest.parse({ model, messages: [...messages] }), pool);
+        const sent = { status: res.status, text: scripted.texts.at(-1)!, conversation: scripted.convs.at(-1)! };
+        if (res.status === 200) messages.push((await res.json()).choices[0].message, { role: "user", content: next });
+        return sent;
+      };
+      return { messages, ask };
+    };
+
+    it.each(PAIRS)("sends the whole history when it comes back to %s after %s has answered, and then what is new", async (first, second) => {
+      const s = session(opener());
+      await s.ask(first, "The first reply.", "Which options are there?");
+      await s.ask(second, "Options A and B.", "Take option B.");
+      const history = s.messages.map((m) => m.content);
+      const back = await s.ask(first, "Done.", "And then?");
+      for (const content of history) expect(back.text).toContain(content);
+      // A request that the other backend doesn't answer changes nothing.
+      expect((await s.ask(second, FAILED)).status).toBe(502);
+      const next = await s.ask(first, "Nothing more.", "Any other options?");
+      expect(next.conversation).toBe(back.conversation);
+      expect(next.text).toContain("And then?");
+      expect(next.text).not.toContain("Options A and B.");
+    });
+
+    it.each(PAIRS)("sends %s the reply of %s that the client kept in place of its own", async (first, second) => {
+      const s = session(opener());
+      await s.ask(first, "The reply it doesn't keep.");
+      s.messages.length = 1;
+      await s.ask(second, "The reply it keeps.", "Go on.");
+      const history = [...s.messages];
+      await s.ask(second, "Another one it doesn't keep.");
+      s.messages.length = history.length;
+      const { text } = await s.ask(first, "Done.");
+      for (const m of history) expect(text).toContain(m.content);
+      expect(text).not.toContain("doesn't keep");
+    });
+
+    it.each(PAIRS)("goes on in both conversations of two sessions that opened with the same message on %s and %s", async (first, second) => {
+      const opening = opener();
+      const [a, b] = [session(opening), session(opening)];
+      const conversations = [(await a.ask(first, "The first reply.", "a2")).conversation, ""];
+      for (const turn of [2, 3, 4]) {
+        // The other session is one turn behind, and its request comes while this one's turn runs.
+        let running!: ReturnType<typeof a.ask>;
+        const go = await new Promise<() => void>((waits) => {
+          scripted.gate = { then: waits } as unknown as Promise<void>;
+          running = a.ask(first, `One reply of turn ${turn}`, `a${turn + 1}`);
+        });
+        scripted.gate = null;
+        const other = await b.ask(second, `Another of turn ${turn}`, `b${turn}`);
+        go();
+        for (const [i, sent] of [await running, other].entries()) {
+          if (conversations[i]) expect(sent.text).not.toContain(opening);
+          conversations[i] ||= sent.conversation;
+          expect(sent.conversation).toBe(conversations[i]);
+        }
+      }
+    });
+
+    it.each(PAIRS)("a session that moves to %s from %s doesn't join the one that opened with the same message there", async (first, second) => {
+      const opening = opener();
+      const [there, moves] = [session(opening), session(opening)];
+      const before = await there.ask(first, "There 1", "there 2");
+      await moves.ask(second, "Moves 1", "moves 2");
+      expect((await moves.ask(second, FAILED)).status).toBe(502); // its conversation starts anew
+      for (let i = 0; i < 3; i++) expect((await moves.ask(first, FAILED)).status).toBe(502);
+      const moved = await moves.ask(first, "Moved", "moves 3");
+      expect(moved.conversation).not.toBe(before.conversation);
+      expect(moved.text).toContain("Moves 1");
+      expect(pool.size).toBe(3); // one for the requests that failed too
+      const after = await there.ask(first, "There 2", "there 3");
+      expect(after.conversation).toBe(before.conversation);
+      expect(after.text).not.toContain(opening);
+      // The longer session's request doesn't hide the reply that the other one got here.
+      for (const i of [3, 4]) await there.ask(first, `There ${i}`, `there ${i + 1}`);
+      expect((await moves.ask(second, "Back", "moves 4")).text).toContain("Moved");
+    });
+
+    it("takes a message that the client wrote itself for another backend's reply only after a request to one", async () => {
+      const s = session(opener());
+      await s.ask("gpt-5.5", "The first reply.", "two");
+      await s.ask("auto(word)", "The second reply.", "three");
+      await s.ask("gpt-5.5", "The third reply.", "four");
+      s.messages.push({ role: "assistant", content: "(The request failed: timed out.)" }, { role: "user", content: "Once more." });
+      const { text } = await s.ask("gpt-5.5", "The fourth reply.");
+      expect(text).toContain("Once more.");
+      expect(text).not.toContain("The first reply.");
+    });
+
+    it("goes on with what is new for a client that changes the replies in its history, also after it has come back", async () => {
+      const s = session(opener());
+      const changed = async (model: string, reply: string, next: string) => {
+        const sent = await s.ask(model, reply, next);
+        s.messages.at(-2).content += " (edited)";
+        return sent;
+      };
+      const start = await changed("auto(word)", "One.", "two");
+      const second = await changed("auto(word)", "Two.", "three");
+      expect(second.conversation).toBe(start.conversation);
+      await changed("gpt-5.5", "Three.", "four");
+      const back = await changed("auto(word)", "Four.", "five");
+      expect(back.text).toContain("Three.");
+      const next = await changed("auto(word)", "Five.", "six");
+      expect(next.conversation).toBe(back.conversation);
+      expect(next.text).not.toContain("Three.");
+    });
+  });
+
+  it("answers a used-up allowance with the 429 and then answers that model itself until the reset", async () => {
+    scripted.queue = [USED_UP];
+    const res = await ask("claude-opus-5.5(word)");
+    expect(res.status).toBe(429);
+    const err = (await res.json()).error;
+    expect(err).toMatchObject({ code: "priority_access_exhausted", param: "day", type: "rate_limit_error" });
+    expect(err.message).toMatch(/allowance of Word's Copilot agent for claude-opus-5.5 is used up for today/);
+    expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
+    officeAgentRuns.length = 0;
+    expect((await ask("claude-opus-5.5(word)")).status).toBe(429);
+    expect(officeAgentRuns).toEqual([]);
+    // Word's other models, and the `chat` backend's Opus 5.5, count on allowances of their own.
+    scripted.queue = [CALL, CALL];
+    expect((await ask("claude-sonnet-5.5(word)")).status).toBe(200);
+    expect((await ask("claude-opus-5.5")).status).toBe(200);
+  });
+
+  it("has the counts of the model's allowance refreshed on every request, an answered 429 included, and on no other backend's", async () => {
+    allowanceReads.length = 0;
+    scripted.queue = [CALL, USED_UP, CALL];
+    await ask("claude-sonnet-5.5(word)");
+    await ask("claude-opus-5.5(word)");
+    await ask("claude-opus-5.5(word)"); // answered without a turn
+    await ask("claude-opus-5.5");
+    expect(allowanceReads).toEqual(["claude-sonnet-5.5(word)", "claude-opus-5.5(word)", "claude-opus-5.5(word)"]);
+  });
+
+  it("answers the 429 without a turn while the counts leave the model none, and serves it again when they don't", async () => {
+    scripted.usedUp = { window: "day", resetsAt: new Date(Date.now() + 3_600_000), message: "no turn is left for the day (ClaudeOpus55QueryDailyWord is 0, ClaudeOpus55QueryWeeklyWord 43)" };
+    const res = await ask("claude-opus-5.5(word)", opener(), { stream: true });
+    expect(res.status).toBe(429); // known before the turn, so a streamed request gets the status too
+    const err = (await res.json()).error;
+    expect(err).toMatchObject({ code: "priority_access_exhausted", param: "day" });
+    expect(err.message).toContain("no turn is left for the day (ClaudeOpus55QueryDailyWord is 0");
+    expect(officeAgentRuns).toEqual([]);
+    scripted.usedUp = null;
+    scripted.queue = [CALL];
+    expect((await ask("claude-opus-5.5(word)")).status).toBe(200);
+  });
+
+  it("runs a saved script on a used-up allowance: that takes no turn", async () => {
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const write = { type: "function", function: { name: "write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } } } };
+      const messages: any[] = [{ role: "system", content: "<cwd>\nC:/work/proj\n</cwd>" }, { role: "user", content: opener() }];
+      const send = () => handleChatCompletion(ChatCompletionRequest.parse({ model: "claude-opus-5.5(word)", tools: [...tools, write], messages }), pool);
+      scripted.queue = [{ fullText: `\`\`\`bash\npy - <<'EOF'\nprint(${"1+".repeat(5000)}1)\nEOF\n\`\`\`` }];
+      const saved = (await (await send()).json()).choices[0].message;
+      expect(saved.tool_calls[0].function.name).toBe("write");
+      scripted.usedUp = { window: "day", resetsAt: new Date(Date.now() + 3_600_000), message: "no turn is left for the day" }; // that turn took the last unit
+      messages.push({ role: "assistant", content: null, tool_calls: saved.tool_calls }, { role: "tool", tool_call_id: saved.tool_calls[0].id, content: "wrote it" });
+      const ran = await send();
+      expect(ran.status).toBe(200);
+      const call = (await ran.json()).choices[0].message.tool_calls[0];
+      expect(JSON.parse(call.function.arguments).command).toMatch(/^bash 'C:\/work\/proj\/m365-cmd-/);
+      messages.push({ role: "assistant", content: null, tool_calls: [call] }, { role: "tool", tool_call_id: call.id, content: "10001" });
+      expect((await send()).status).toBe(429); // its result needs a turn
+      expect(officeAgentRuns).toHaveLength(1);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
+
+  it("answers the 429 for both models that share an allowance", async () => {
+    scripted.queue = [USED_UP];
+    expect((await ask("claude-opus-5(word)")).status).toBe(429);
+    expect((await ask("claude-opus-4.8(word)")).status).toBe(429);
+    expect(officeAgentRuns).toHaveLength(1);
+  });
+
+  it("answers a request that the turn budget holds back with its 429, without a turn", async () => {
+    try {
+      for (const [reason, code] of [["throttle hold", "m365_throttle_hold"], ["refill", "m365_turn_budget"]] as const) {
+        scripted.budgetHold = new TurnBudgetHold(reason, 30 * 60_000, Date.now());
+        const res = await ask("auto(word)");
+        expect(res.status).toBe(429);
+        expect(res.headers.get("Retry-After")).toBe("1800");
+        expect((await res.json()).error.code).toBe(code);
+      }
+      expect(officeAgentRuns).toEqual([]);
+    } finally {
+      scripted.budgetHold = null;
+    }
+  });
+
+  it("answers a turn that the turn budget holds back when it would be sent again with that 429 too", async () => {
+    scripted.queue = [{ fullText: "", fails: new TurnBudgetHold("throttle hold", 30 * 60_000, Date.now()) }];
+    const res = await ask("auto(word)");
+    expect(res.status).toBe(429);
+    expect(res.headers.get("Retry-After")).toBe("1800");
+    expect((await res.json()).error.code).toBe("m365_throttle_hold");
+    expect(officeAgentRuns).toHaveLength(1);
+  });
+
+  it("continues a conversation that opened with more than Chathub keeps for the model of that name, and so does the agent runtime", async () => {
+    for (const [model, texts] of [["gpt-6.2-sol(word)", () => officeAgentRuns.map((r) => r.text)], ["gpt-6.2-sol(cowork)", () => runtimeRuns.map((r) => r.text)]] as const) {
+      runtimeRuns.length = 0;
+      pool = new SessionPool();
+      pool.noteUnkeptOpening("gpt-6.2-sol", 250_000);
+      const content = `${opener()} ${"x".repeat(300_000)}`;
+      scripted.queue = [CALL, { fullText: "Done." }];
+      await ask(model, content);
+      expect((await followUp(model, content, "a.txt")).status, model).toBe(200);
+      expect(texts()).toHaveLength(2);
+      expect(texts()[1], model).toContain("a.txt");
+      expect(texts()[1].length, model).toBeLessThan(10_000);
+    }
+  });
+
+  it("serves no other model for a used-up Word allowance: the two fallback variables apply to the chat backend only", async () => {
+    process.env.M365_OPUS_FALLBACK_MODEL = "claude-opus-4.8";
+    process.env.M365_SONNET_FALLBACK_MODEL = "claude-sonnet-5";
+    for (const model of ["claude-opus-5.5(word)", "claude-sonnet-5.5(word)"]) {
+      scripted.queue = [USED_UP];
+      scripted.models = [];
+      officeAgentRuns.length = 0;
+      expect((await ask(model)).status, model).toBe(429); // the turn that was refused
+      expect((await ask(model)).status, model).toBe(429); // and the next request, without a turn
+      expect(officeAgentRuns, model).toHaveLength(1);
+      expect(scripted.models, model).toHaveLength(1);
+    }
+  });
+
+  it("takes no Word reply for the `chat` backend's refusal by its text, and applies none of that backend's ceiling to its length", async () => {
+    scripted.queue = [{ fullText: CHAT_REFUSAL_TEXT }, { fullText: "x".repeat(20_000) }];
+    const res = await ask("claude-opus-5.5(word)", opener(), { tools: undefined });
+    expect(res.status).toBe(200);
+    expect((await res.json()).choices[0].message.content).toBe(CHAT_REFUSAL_TEXT);
+    expect((await (await ask("claude-opus-5.5(word)", opener(), { tools: undefined })).json()).choices[0].finish_reason).toBe("stop");
+    scripted.queue = [{ fullText: "x".repeat(20_000) }];
+    const streamed = await (await ask("claude-opus-5.5(word)", opener(), { tools: undefined, stream: true })).text();
+    expect([...streamed.matchAll(/"finish_reason":"(\w+)"/g)].map((m) => m[1])).toEqual(["stop"]);
+  });
+
+  it("answers a turn billed by credits that the account can't pay with, or has used up, with a 403", async () => {
+    for (const [i, errorCode] of ["billing_access_denied", "disabled_by_billing", "error_metering_consumer_credits_exhausted"].entries()) {
+      scripted.queue = [{ fullText: "", result: { value: "Forbidden", errorCode, message: "M365 bills Word's ClaudeSlot13 by Copilot credits, and the signed-in account can't pay with them." } }];
+      const res = await ask("claude-fable-5.2(word)_credit");
+      expect(res.status, errorCode).toBe(403);
+      expect((await res.json()).error).toMatchObject({ type: "permission_error", code: "credits_unavailable", param: errorCode });
+      expect(officeAgentRuns).toHaveLength(i + 1); // no retry
+    }
+  });
+
+  it("has a turn wait for the turn budget, but not one that the model contract refuses, which isn't sent", async () => {
+    const result = { value: "Forbidden", errorCode: "billing_access_denied", message: "M365 bills Word's ClaudeSlot13 by Copilot credits, and the signed-in account can't pay with them." };
+    for (const refused of [false, true]) {
+      scripted.refusedByContract = refused;
+      scripted.awaitTurnBudgetCalls = [];
+      scripted.queue = [{ fullText: "", result }];
+      const res = await ask("claude-fable-5.2(word)_credit");
+      scripted.refusedByContract = false;
+      expect(res.status).toBe(403);
+      expect(scripted.awaitTurnBudgetCalls, `refused by the contract: ${refused}`).toHaveLength(refused ? 0 : 1);
+    }
+  });
+
+  it("re-sends the whole history in a fresh conversation when the server no longer has the conversation", async () => {
+    const content = `${opener()} ${"x".repeat(250_000)}`;
+    scripted.queue = [CALL, { fullText: "An answer without context.", conversationLost: true }, { fullText: "Done." }];
+    await ask("auto(word)", content);
+    const res = await followUp("auto(word)", content, "a.txt");
+    expect(res.status).toBe(200);
+    expect((await res.json()).choices[0].message.content).toBe("Done.");
+    expect(officeAgentRuns).toHaveLength(3);
+    expect(officeAgentRuns[1].text).not.toContain(content);
+    expect(officeAgentRuns[2].text).toContain(content);
+    expect(officeAgentRuns[2].text).toContain("a.txt");
+    expect(officeAgentRuns[2].conversation).not.toBe(officeAgentRuns[0].conversation);
+    // The turn sent into the lost conversation was stopped before its reply: the agent
+    // says so with the turn's first annotation, and a Claude entry's reply comes whole at the end.
+    expect(officeAgentRuns[1].yielded).toBe(0);
+    expect(scripted.signals.at(-2)?.aborted).toBe(true);
+    // It says nothing of the length that Chathub keeps.
+    expect(pool.unkeptOpeningChars("auto")).toBe(Infinity);
+  });
+
+  // Opus 4.8 is for premium accounts only on the `chat` backend, which sends its failed turns once.
+  it.each(["auto(word)", "claude-opus-4.8(word)"])("re-sends a failed turn on %s once in a fresh conversation, then says that Word's agent failed it", async (model) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const failed = { fullText: "", result: { value: "InternalError", errorCode: "AgentDisengaged", message: "Something went wrong. Please try again in a moment or start a new chat." }, turnState: "Failed" };
+      scripted.queue = [failed, failed];
+      const pending = ask(model);
+      await vi.runAllTimersAsync();
+      const res = await pending;
+      expect(res.status).toBe(502);
+      const { error } = await res.json();
+      expect(error.message).toMatch(/^Word's Copilot agent failed this turn twice \(AgentDisengaged: Something went wrong/);
+      expect(error.type).toBe("upstream_error");
+      expect(officeAgentRuns).toHaveLength(2);
+      expect(officeAgentRuns[1].conversation).not.toBe(officeAgentRuns[0].conversation);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answers a failed turn of a million characters as too long, without sending it again", async () => {
+    const failed = { fullText: "", result: { value: "InternalError", errorCode: "AgentDisengaged", message: "Something went wrong. Please try again in a moment or start a new chat." }, turnState: "Failed" };
+    scripted.queue = [failed];
+    const res = await ask("auto(word)", `${opener()} ${"x".repeat(1_000_000)}`);
+    expect(res.status).toBe(400);
+    const err = (await res.json()).error;
+    expect(err).toMatchObject({ type: "invalid_request_error", code: "context_length_exceeded", param: "AgentDisengaged" });
+    expect(err.message).toMatch(/^Word's Copilot agent failed this turn \(AgentDisengaged: Something went wrong.*\), which carried \d+ characters\. It fails this way when the prompt is too long for the model\. /);
+    expect(officeAgentRuns).toHaveLength(1);
+  });
+
+  it("sends a turn of that length again when it failed in another way", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      scripted.queue = [{ fullText: "", result: { value: "InternalError", errorCode: "error_llm_error" }, turnState: "Failed" }, { fullText: "Done." }];
+      const pending = ask("auto(word)", `${opener()} ${"x".repeat(1_000_000)}`);
+      await vi.runAllTimersAsync();
+      expect((await pending).status).toBe(200);
+      expect(officeAgentRuns).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks once, in the same conversation, for a reply that came without text", async () => {
+    // As seen: the model wrote the tool block into its reasoning, where the server had replaced each run of spaces by one.
+    scripted.queue = [{ fullText: "", reasoning: ["```bash\npython3 - <<'PY'\nif True:\n print(1)\nPY\n```"] }, { fullText: "```bash\npython3 - <<'PY'\nif True:\n    print(1)\nPY\n```" }];
+    const content = opener();
+    const res = await ask("auto(word)", content);
+    expect(res.status).toBe(200);
+    const [call] = (await res.json()).choices[0].message.tool_calls;
+    expect(JSON.parse(call.function.arguments).command).toContain("\n    print(1)\n");
+    expect(officeAgentRuns).toHaveLength(2);
+    expect(officeAgentRuns[1].conversation).toBe(officeAgentRuns[0].conversation);
+    expect(officeAgentRuns[1].text).toMatch(/^Your last message reached me with no text in it\. /);
+    // The next request goes on in that conversation, with its new messages only.
+    scripted.queue = [{ fullText: "Done." }];
+    expect((await followUp("auto(word)", content, "1")).status).toBe(200);
+    expect(officeAgentRuns).toHaveLength(3);
+    expect(officeAgentRuns[2].conversation).toBe(officeAgentRuns[0].conversation);
+    expect(officeAgentRuns[2].text).not.toContain("guide me through this from my terminal");
+  });
+
+  it("asks for it without the request's attachments, which the turn before had", async () => {
+    scripted.queue = [{ fullText: "" }, { fullText: "A chart." }];
+    const image = { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } };
+    const res = await handleChatCompletion(ChatCompletionRequest.parse({ model: "auto(word)", messages: [{ role: "user", content: [{ type: "text", text: opener() }, image] }] }), pool);
+    expect(res.status).toBe(200);
+    expect(officeAgentRuns.map((r) => r.images.length)).toEqual([1, 0]);
+  });
+
+  it("asks for it in a streamed response too: the reasoning once, then the reply", async () => {
+    scripted.queue = [{ fullText: "", reasoning: ["```bash\nls\n```"] }, { fullText: "```bash\nls\n```" }];
+    const res = await ask("auto(word)", opener(), { stream: true });
+    expect(res.status).toBe(200);
+    const deltas = (await res.text()).split("\n").filter((l) => l.startsWith("data: {")).map((l) => JSON.parse(l.slice(6)).choices[0]?.delta ?? {});
+    expect(deltas.map((d) => d.reasoning_content ?? "").join("")).toBe("```bash\nls\n```");
+    expect(deltas.flatMap((d) => d.tool_calls ?? []).map((c) => c.function?.arguments ?? "").join("")).toContain("ls");
+    expect(officeAgentRuns).toHaveLength(2);
+  });
+
+  it("answers as for any turn when the one that asks for the reply is throttled", async () => {
+    scripted.queue = [{ fullText: "" }, { fullText: "", result: { value: "Throttled", errorCode: "error_user_throttled" } }];
+    const res = await ask("auto(word)");
+    expect(res.status).toBe(429);
+    expect((await res.json()).error.code).toBe("m365_throttled");
+    expect(officeAgentRuns).toHaveLength(2);
+  });
+
+  it("answers with a 502 when the reply asked for comes without text too", async () => {
+    scripted.queue = [{ fullText: "" }, { fullText: "" }, { fullText: "not asked for" }];
+    const res = await ask("auto(word)");
+    expect(res.status).toBe(502);
+    expect((await res.json()).error).toMatchObject({ type: "upstream_empty_response", code: "word_no_reply", message: "Word's Copilot agent ended the turn without any reply text (Success), also after it was asked for one." });
+    expect(officeAgentRuns).toHaveLength(2);
+  });
+
+  it("doesn't answer with the part of a reply that a policy ended", async () => {
+    // As the real session: the pieces were streamed, and the text is removed at the end.
+    const ENDED = { fullText: "", deltas: ["```bash\nls\n```\n", "and then"], messageType: "Disengaged", result: { value: "Disengaged", errorCode: "error_rai_policy_violation" } };
+    scripted.queue = [ENDED, ENDED];
+    const res = await ask("gpt-6.1-sol(word)");
+    expect(res.status).toBe(502);
+    expect((await res.json()).error).toEqual({ message: "Word's Copilot agent refused this request (error_rai_policy_violation).", type: "disengaged", param: "error_rai_policy_violation" });
+    expect(officeAgentRuns).toHaveLength(2); // once more in a fresh conversation, as after any Disengaged turn with tools
+    // A reply that streams live has reached the client in part: the stream ends in the error.
+    scripted.queue = [{ ...ENDED, deltas: ["The first part of an answer that is long enough to be sent on, ", "and more of it."] }];
+    const live = await (await ask("gpt-6.1-sol(word)", opener(), { tools: undefined, stream: true })).text();
+    expect(live).toContain("The first part of an answer");
+    expect(live).toContain("Word's Copilot agent failed this turn after part of its reply had streamed (Disengaged, error_rai_policy_violation)");
+    expect(live).toContain('"type":"disengaged"');
+    expect(live).not.toContain('"finish_reason":"stop"');
+  });
+
+  it("answers a throttled turn with a 429 that names Word's agent", async () => {
+    scripted.queue = [{ fullText: "", result: { value: "Throttled", errorCode: "error_user_throttled", message: "Word's agent answered error_user_throttled." } }];
+    const res = await ask("auto(word)");
+    expect(res.status).toBe(429);
+    const err = (await res.json()).error;
+    expect(err).toMatchObject({ code: "m365_throttled", param: "error_user_throttled" });
+    expect(err.message).toMatch(/^Word's Copilot agent throttled this account/);
+    expect(err.message).not.toMatch(/new conversations/);
+    expect(err.message).toMatch(/the account's throttle, which counts the turns of the `chat` backend and of the Office apps' agents together/);
+    // A model at its capacity is no throttle of the account's.
+    scripted.queue = [{ fullText: "", result: { value: "Throttled", errorCode: "error_metering_enterprise_at_capacity", message: "Something went wrong." } }];
+    const full = (await (await ask("auto(word)")).json()).error;
+    expect(full).toMatchObject({ code: "m365_throttled", param: "error_metering_enterprise_at_capacity" });
+    expect(full.message).toBe("Word's Copilot agent throttled the turn (error_metering_enterprise_at_capacity): Something went wrong.");
+  });
+
+  it("counts a throttled turn towards the backoff that the `chat` backend's throttled turns count towards, and an answer ends the count", async () => {
+    const THROTTLED = { fullText: "", result: { value: "Throttled", errorCode: "error_user_throttled", message: "Something went wrong." } };
+    const throttled = async (model: string) => {
+      scripted.queue = [THROTTLED];
+      expect((await ask(model)).status).toBe(429);
+    };
+    // Two conversations throttled, on Word's agent and on the `chat` backend, and then an answer: nothing is counted any more.
+    await throttled("auto(word)");
+    await throttled("gpt-5.5");
+    scripted.queue = [CALL];
+    expect((await ask("auto(word)")).status).toBe(200);
+    await throttled("auto(word)");
+    await throttled("gpt-5.5");
+    // A model at its capacity isn't the account's throttle.
+    scripted.queue = [{ fullText: "", result: { value: "Throttled", errorCode: "error_metering_enterprise_at_capacity", message: "Something went wrong." } }];
+    expect((await ask("claude-opus-5.5(word)")).status).toBe(429);
+    expect(isDegradationBackoff()).toBe(false);
+    // The third in a row, on either: the turns of both are paced.
+    await throttled("auto(word)");
+    expect(isDegradationBackoff()).toBe(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      for (const model of ["auto(word)", "gpt-5.5"]) {
+        const sent = scripted.texts.length;
+        scripted.queue = [THROTTLED];
+        const paced = ask(model);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(scripted.texts, model).toHaveLength(sent);
+        await vi.runAllTimersAsync();
+        expect((await paced).status, model).toBe(429);
+        expect(scripted.texts, model).toHaveLength(sent + 1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends the whole history in a fresh conversation when a request names another (word) model", async () => {
+    const content = opener();
+    scripted.queue = [CALL, { fullText: "Done." }];
+    await ask("auto(word)", content);
+    expect((await followUp("gpt-6.2-sol(word)", content, "a.txt")).status).toBe(200);
+    expect(officeAgentRuns).toHaveLength(2);
+    expect(officeAgentRuns[1].conversation).not.toBe(officeAgentRuns[0].conversation);
+    expect(officeAgentRuns[1].text).toContain(content);
+    expect(officeAgentRuns[1].text).toContain("a.txt");
+  });
+
+  it("names the agent's status when a turn fails after part of its reply was streamed, and doesn't send it again", async () => {
+    scripted.queue = [{ fullText: "", deltas: ["The first part of an answer that is long enough to be sent on, ", "and more of it."], turnState: "Failed", result: { value: "InternalError", errorCode: "error_llm_error", message: "Something went wrong." } }];
+    const live = await (await ask("gpt-5.6(word)", opener(), { tools: undefined, stream: true })).text();
+    expect(live).toContain("The first part of an answer");
+    expect(live).toContain("Word's Copilot agent failed this turn after part of its reply had streamed (InternalError, error_llm_error)");
+    expect(live).toContain('"type":"upstream_error"');
+    expect(officeAgentRuns).toHaveLength(1);
+  });
+
+  it("starts the request after a failed one in a fresh conversation", async () => {
+    const content = opener();
+    scripted.queue = [CALL, { fullText: "" }, { fullText: "" }, { fullText: "Done." }];
+    await ask("auto(word)", content);
+    expect((await followUp("auto(word)", content, "a.txt")).status).toBe(502);
+    const res = await followUp("auto(word)", content, "a.txt");
+    expect(res.status).toBe(200);
+    expect(officeAgentRuns).toHaveLength(4);
+    expect(officeAgentRuns[3].conversation).not.toBe(officeAgentRuns[0].conversation);
+    expect(officeAgentRuns[3].text).toContain(content);
+  });
+
+  it("starts the request after one that failed twice in a fresh conversation too", async () => {
+    const content = opener();
+    const FAILED = { fullText: "", turnState: "Failed", result: { value: "InternalError", errorCode: "error_llm_error" } };
+    scripted.queue = [CALL, FAILED, FAILED, { fullText: "Done." }];
+    await ask("auto(word)", content);
+    expect((await followUp("auto(word)", content, "a.txt")).status).toBe(502);
+    expect((await followUp("auto(word)", content, "a.txt")).status).toBe(200);
+    expect(officeAgentRuns).toHaveLength(4);
+    expect(officeAgentRuns[3].conversation).not.toBe(officeAgentRuns[2].conversation);
+    expect(officeAgentRuns[3].text).toContain(content);
+  });
+
+  it("goes on with the conversation after a request that failed before a turn was sent, the note on the last reply included", async () => {
+    const content = opener();
+    const NOTE = "only the first of the 2 tool calls in your previous reply was run";
+    const refusedUnsent = { fullText: "", unsent: true, result: { value: "Forbidden", errorCode: "billing_access_denied", message: "Not paid for." } };
+    scripted.queue = [{ fullText: "```bash\nls\n```\n```bash\npwd\n```" }, refusedUnsent, { fullText: "Done." }];
+    await ask("auto(word)", content);
+    // The turn budget holds the next request back …
+    scripted.budgetHold = new TurnBudgetHold("throttle hold", 30 * 60_000, Date.now());
+    try {
+      expect((await followUp("auto(word)", content, "a.txt")).status).toBe(429);
+    } finally {
+      scripted.budgetHold = null;
+    }
+    expect(officeAgentRuns).toHaveLength(1);
+    // … the session refuses the one after it by the model contract …
+    expect((await followUp("auto(word)", content, "a.txt")).status).toBe(403);
+    // … and the third is answered in the first one's conversation.
+    expect((await followUp("auto(word)", content, "a.txt")).status).toBe(200);
+    expect(officeAgentRuns).toHaveLength(3);
+    expect(officeAgentRuns[2].conversation).toBe(officeAgentRuns[0].conversation);
+    expect(officeAgentRuns[2].text).toContain(NOTE);
+    expect(officeAgentRuns[2].text).not.toContain(content);
+  });
+
+  it("frames a tool request in the user voice: every Word turn is agent-less", async () => {
+    scripted.queue = [CALL];
+    await ask("gpt-6.2-sol(word)");
+    expect(officeAgentRuns[0].text).not.toContain("<system>");
+    expect(officeAgentRuns[0].useAgent).toBe(false);
   });
 });

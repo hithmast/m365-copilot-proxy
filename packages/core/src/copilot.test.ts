@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import {
   AGENT_CLAUDE_TONES,
   AGENTLESS_TOOL_TONES,
@@ -14,7 +14,6 @@ import {
   isIncludedOpusModel,
   meteredBudgetOf,
   PRIORITY_ACCESS_FALLBACK_ENV,
-  priorityAccessFallbackModel,
   isSonnet5Model,
   isSonnet55Model,
   isAgentRouteAlive,
@@ -26,9 +25,12 @@ import {
   requestUsesAgent,
   resetAgentRoutes,
   STREAMHUB_MODELS,
+  thinkingLevelFor,
+  thinkingLevelsForModel,
   toneUsesToolAgent,
   toolRequestUsesAgent,
 } from "./copilot.js";
+import { priorityAccessFallbackModel } from "./backends.js";
 
 const INCLUDED = { scenario: "OfficeWebIncludedCopilot", licenseType: "Starter" };
 const PAID = { scenario: "OfficeWebPaidCopilot", licenseType: "Premium" };
@@ -73,6 +75,17 @@ describe("Sonnet routing — one tone, two models", () => {
       expect(isSonnet5Model(id)).toBe(false);
       expect(getScenarioForModel(id)).toEqual(PAID);
     }
+  });
+
+  it("sends claude-sonnet-5.6 and the strings a client may send for it to the paid Claude_Sonnet, not 4.6 or 5 (§80)", () => {
+    // Since 2026-12-22 the paid scenario's Claude_Sonnet self-IDs as Sonnet 5.6 on some premium accounts (§80 F246).
+    for (const id of ["claude-sonnet-5.6", "claude-sonnet-5.6[1m]", "claude-sonnet-5-6-20261222", "Claude-Sonnet-5.6"]) {
+      expect(getToneForModel(id)).toBe("Claude_Sonnet");
+      expect(isSonnet55Model(id)).toBe(true);
+      expect(isSonnet5Model(id)).toBe(false);
+      expect(getScenarioForModel(id)).toEqual(PAID);
+    }
+    expect(getAvailableModels()).toContain("claude-sonnet-5.6");
   });
 
   it("routes unmapped Sonnet 5 strings a client may send to Sonnet 5, not 4.6 or 5.5", () => {
@@ -157,7 +170,7 @@ describe("GPT-6 routing", () => {
 describe("which tool requests carry the tool agent", () => {
   const usesAgent = (model: string) => toneUsesToolAgent(getToneForModel(model));
 
-  it("keeps GPT-6 off the agent — it is a dead route with it attached (#41)", () => {
+  it("keeps GPT-6 off the agent — it was a dead route with it attached (#41)", () => {
     expect(AGENTLESS_TOOL_TONES.has("Gpt_6_Reasoning")).toBe(true);
     expect(usesAgent("gpt-6-think-deeper")).toBe(false);
   });
@@ -188,7 +201,7 @@ describe("GPT-6 Sol routing (#23)", () => {
     delete process.env.M365_FORCE_AGENT;
   });
 
-  it("maps gpt-6-sol to Gpt_6_Sol_Reasoning on the INCLUDED scenario — it isn't gated", () => {
+  it("maps gpt-6-sol to Gpt_6_Sol_Reasoning on the INCLUDED scenario", () => {
     expect(getToneForModel("gpt-6-sol")).toBe("Gpt_6_Sol_Reasoning");
     expect(getAvailableModels()).toContain("gpt-6-sol");
     expect(PAID_SCENARIO_TONES.has("Gpt_6_Sol_Reasoning")).toBe(false);
@@ -234,6 +247,26 @@ describe("GPT-6 Sol routing (#23)", () => {
     expect(toolRequestUsesAgent("Gpt_5_5_Reasoning")).toBe(true);
     expect(toolRequestUsesAgent("Gpt_6_Sol_Reasoning")).toBe(false);
   });
+
+  it("reads M365_FORCE_AGENT's on/off spellings, and leaves anything else to the per-tone rule (#197)", () => {
+    try {
+      for (const value of ["1", "true", "on", "yes"]) {
+        process.env.M365_FORCE_AGENT = value;
+        expect(toolRequestUsesAgent("Claude_Sonnet")).toBe(true);
+        expect(toolRequestUsesAgent("Gpt_6_Sol_Reasoning")).toBe(true);
+      }
+      for (const value of ["0", "false", "off", "no"]) {
+        process.env.M365_FORCE_AGENT = value;
+        expect(toolRequestUsesAgent("Gpt_5_5_Reasoning")).toBe(false);
+      }
+      // A value that says neither is the third state: the tone decides.
+      process.env.M365_FORCE_AGENT = "sometimes";
+      expect(toolRequestUsesAgent("Gpt_5_5_Reasoning")).toBe(true);
+      expect(toolRequestUsesAgent("Claude_Sonnet")).toBe(false);
+    } finally {
+      delete process.env.M365_FORCE_AGENT;
+    }
+  });
 });
 
 describe("GPT-6.1 Sol routing (§27)", () => {
@@ -241,7 +274,7 @@ describe("GPT-6.1 Sol routing (§27)", () => {
     resetAgentRoutes();
   });
 
-  it("maps gpt-6.1-sol to Gpt_61_Sol_Reasoning on the INCLUDED scenario — every account, unmetered", () => {
+  it("maps gpt-6.1-sol to Gpt_61_Sol_Reasoning on the INCLUDED scenario, unmetered", () => {
     expect(getToneForModel("gpt-6.1-sol")).toBe("Gpt_61_Sol_Reasoning");
     expect(getAvailableModels()).toContain("gpt-6.1-sol");
     expect(PAID_SCENARIO_TONES.has("Gpt_61_Sol_Reasoning")).toBe(false);
@@ -249,7 +282,7 @@ describe("GPT-6.1 Sol routing (§27)", () => {
     expect(meteredBudgetOf("gpt-6.1-sol")).toBeNull();
   });
 
-  it("takes the agent only on a premium account, learned per tone", () => {
+  it("takes the agent until its route proves dead, learned per tone", () => {
     expect(PREMIUM_ONLY_AGENT_TONES.has("Gpt_61_Sol_Reasoning")).toBe(true);
     expect(toneUsesToolAgent("Gpt_61_Sol_Reasoning")).toBe(true);
     noteAgentRouteDead("Gpt_61_Sol_Reasoning");
@@ -258,16 +291,67 @@ describe("GPT-6.1 Sol routing (§27)", () => {
   });
 });
 
-describe("GPT-6.2 Sol and Astra, GPT-6 Astra, Claude Fable (§45)", () => {
-  it("routes GPT-6.2 on the included scenario, with no budget in meteredBudgetOf, and gates GPT-6 Astra on the paid one", () => {
-    // Included: both GPT-6.2 tones serve there; GPT-6 Astra gives the BotConnection apology (F121).
-    // On a premium account a GPT-6.2 Sol turn lowered GPT62SolQuery* there too (§66 F186); other
-    // accounts haven't been read (H66a), so no model maps to that budget.
-    for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
-      expect(getScenarioForModel(id)).toEqual(INCLUDED);
+describe("GPT-6.2 Sol and Astra, GPT-6 Astra, Claude Fable (§45, §72)", () => {
+  afterEach(() => {
+    resetAgentRoutes();
+    delete process.env.M365_SCENARIO;
+    delete process.env.M365_TRANSPORT;
+  });
+
+  it("routes GPT-6.2 Sol, GPT-6.2 Astra and GPT-6 Astra on the paid scenario, with no budget in meteredBudgetOf", () => {
+    // Paid: GPT-6.2 Sol (`2026-06`) and GPT-6.2 Astra (`2026-05`) downgrade to a `2025-12` model
+    // on the included scenario (§72 F207/F208); GPT-6 Astra gives the BotConnection apology on
+    // included (F121, §72). A non-premium account is refused all three on the included scenario
+    // and served no model on the paid scenario (§61 F171, §72 F209).
+    // On a premium account a GPT-6.2 Sol turn lowers GPT62SolQuery* on both scenarios (§66 F186,
+    // §72 F209); other accounts haven't been read (H66a), so no model maps to that budget.
+    for (const [id, tone] of [
+      ["gpt-6.2-sol", "Gpt_62_Sol_Reasoning"],
+      ["gpt-6.2-astra", "Gpt_62_Astra_Reasoning"],
+      ["gpt-6-astra", "Gpt_6_Astra_Reasoning"],
+    ] as const) {
+      expect(PAID_SCENARIO_TONES.has(tone)).toBe(true);
+      expect(getScenarioForModel(id)).toEqual(PAID);
+      expect(getScenarioForTone(tone)).toEqual(PAID);
+      expect(getTurnRouting(id)).toEqual({ transport: "chathub", ...PAID });
       expect(meteredBudgetOf(id)).toBeNull();
     }
-    expect(getScenarioForModel("gpt-6-astra")).toEqual(PAID);
+  });
+
+  it("lets M365_SCENARIO override GPT-6.2 Sol and GPT-6.2 Astra routing", () => {
+    process.env.M365_SCENARIO = "OfficeWebIncludedCopilot";
+    for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+      expect(getScenarioForModel(id).scenario).toBe("OfficeWebIncludedCopilot");
+      expect(getTurnRouting(id)).toEqual({
+        transport: "chathub",
+        scenario: "OfficeWebIncludedCopilot",
+        licenseType: "Premium",
+      });
+    }
+  });
+
+  it("goes under StreamHub's pair over StreamHub without the agent for GPT-6.2 Sol and Astra", () => {
+    process.env.M365_TRANSPORT = "streamhub";
+    for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+      expect(STREAMHUB_MODELS.has(id)).toBe(false);
+      expect(getTurnRouting(id)).toEqual({ transport: "streamhub", ...getStreamHubScenario() });
+      expect(requestUsesAgent(id, true)).toBe(false);
+    }
+  });
+
+  it("sends tool requests for GPT-6.2 Sol, GPT-6.2 Astra and GPT-6 Astra with the agent (§72 F209)", () => {
+    resetAgentRoutes();
+    for (const [id, tone] of [
+      ["gpt-6.2-sol", "Gpt_62_Sol_Reasoning"],
+      ["gpt-6.2-astra", "Gpt_62_Astra_Reasoning"],
+      ["gpt-6-astra", "Gpt_6_Astra_Reasoning"],
+    ] as const) {
+      expect(AGENTLESS_TOOL_TONES.has(tone)).toBe(false);
+      expect(PREMIUM_ONLY_AGENT_TONES.has(tone)).toBe(false);
+      expect(toneUsesToolAgent(tone)).toBe(true);
+      expect(requestUsesAgent(id, true)).toBe(true);
+      expect(requestUsesAgent(id, false)).toBe(false);
+    }
   });
 
   it("sends a Fable-labelled ID to Claude_Fable rather than to Sonnet, and keeps it agent-less", () => {
@@ -276,6 +360,160 @@ describe("GPT-6.2 Sol and Astra, GPT-6 Astra, Claude Fable (§45)", () => {
     }
     expect(getScenarioForModel("claude-fable")).toEqual(INCLUDED);
     expect(toneUsesToolAgent("Claude_Fable")).toBe(false);
+  });
+});
+
+describe("GPT-6.3 Astra (§70, §73)", () => {
+  it("routes gpt-6.3-astra on the paid scenario, with no budget in meteredBudgetOf", () => {
+    // The included scenario answered without working the problem out at every thinking level;
+    // the paid one reasoned and honoured them (§73). Its metering keys read 0 on an account
+    // billed in credits and the turns were served (§73), and a premium account's map has none (F196).
+    expect(getAvailableModels()).toContain("gpt-6.3-astra");
+    expect(getToneForModel("gpt-6.3-astra")).toBe("Gpt_63_Astra_Reasoning");
+    expect(PAID_SCENARIO_TONES.has("Gpt_63_Astra_Reasoning")).toBe(true);
+    expect(getScenarioForModel("gpt-6.3-astra")).toEqual(PAID);
+    expect(meteredBudgetOf("gpt-6.3-astra")).toBeNull();
+  });
+
+  it("sends its tool requests with the agent, which served it on both scenarios (F197)", () => {
+    resetAgentRoutes();
+    expect(AGENTLESS_TOOL_TONES.has("Gpt_63_Astra_Reasoning")).toBe(false);
+    expect(PREMIUM_ONLY_AGENT_TONES.has("Gpt_63_Astra_Reasoning")).toBe(false);
+    expect(toneUsesToolAgent("Gpt_63_Astra_Reasoning")).toBe(true);
+    expect(requestUsesAgent("gpt-6.3-astra", true)).toBe(true);
+    expect(requestUsesAgent("gpt-6.3-astra", false)).toBe(false);
+  });
+});
+
+describe("thinking levels (§73)", () => {
+  it("passes an effort the tone takes, lowercased; minimal and none as low, Codex's ultra as the highest", () => {
+    expect(thinkingLevelFor("Gpt_63_Astra_Reasoning", "max")).toBe("max");
+    expect(thinkingLevelFor("Gpt_63_Astra_Reasoning", " XHigh ")).toBe("xhigh");
+    expect(thinkingLevelFor("Claude_Fable", "medium")).toBe("medium");
+    expect(thinkingLevelFor("Claude_Fable", "minimal")).toBe("low");
+    expect(thinkingLevelFor("Gpt_63_Astra_Reasoning", "none")).toBe("low");
+    expect(thinkingLevelFor("Gpt_63_Astra_Reasoning", "ultra")).toBe("max");
+  });
+
+  it("sends nothing without an effort, for a value that isn't one, or for a tone without levels", () => {
+    expect(thinkingLevelFor("Gpt_63_Astra_Reasoning", undefined)).toBeNull();
+    expect(thinkingLevelFor("Gpt_63_Astra_Reasoning", "")).toBeNull();
+    expect(thinkingLevelFor("Gpt_63_Astra_Reasoning", "turbo")).toBeNull();
+    expect(thinkingLevelFor("Gpt_62_Astra_Reasoning", "max")).toBeNull();
+    expect(thinkingLevelFor("Claude_Opus", "ultra")).toBeNull();
+  });
+
+  it("lists a model's levels by its tone", () => {
+    expect(thinkingLevelsForModel("gpt-6.3-astra")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(thinkingLevelsForModel("claude-fable")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(thinkingLevelsForModel("gpt-6.2-astra")).toEqual([]);
+  });
+});
+
+describe("GPT-6.2 (§71)", () => {
+  afterEach(() => {
+    delete process.env.M365_TRANSPORT;
+  });
+
+  it("routes gpt-6.2 on the paid scenario, where Gpt_62_Chat self-IDs as GPT-6.2, with no budget in meteredBudgetOf", () => {
+    // On the included scenario the tone self-IDed as the GPT-5 chat model and, like Gpt_5_5_Chat, didn't
+    // know who was elected pope in May 2025; on the paid one it did (F202). A non-premium account is
+    // refused it on both, and no route's turn lowered a metering key on a premium account (F201).
+    expect(getAvailableModels()).toContain("gpt-6.2");
+    expect(getToneForModel("gpt-6.2")).toBe("Gpt_62_Chat");
+    expect(PAID_SCENARIO_TONES.has("Gpt_62_Chat")).toBe(true);
+    expect(getScenarioForModel("gpt-6.2")).toEqual(PAID);
+    expect(getScenarioForTone("Gpt_62_Chat")).toEqual(PAID);
+    expect(meteredBudgetOf("gpt-6.2")).toBeNull();
+    // The other GPT-6.2 tones (§72) and GPT-6.3 Astra (§73) also route on the paid scenario.
+    expect(getScenarioForModel("gpt-6.2-sol")).toEqual(PAID);
+    expect(getScenarioForModel("gpt-6.2-astra")).toEqual(PAID);
+    expect(getScenarioForModel("gpt-6.3-astra")).toEqual(PAID);
+  });
+
+  it("goes under StreamHub's pair over StreamHub, where it self-IDed as GPT-6.2 too, and without the agent", () => {
+    process.env.M365_TRANSPORT = "streamhub";
+    expect(getTurnRouting("gpt-6.2")).toEqual({ transport: "streamhub", ...getStreamHubScenario() });
+    expect(STREAMHUB_MODELS.has("gpt-6.2")).toBe(false);
+    // StreamHub carries no declarative agent, so its tool requests go agent-less there.
+    expect(requestUsesAgent("gpt-6.2", true)).toBe(false);
+  });
+
+  it("sends its tool requests with the agent, which served it on both scenarios (F203)", () => {
+    resetAgentRoutes();
+    expect(AGENTLESS_TOOL_TONES.has("Gpt_62_Chat")).toBe(false);
+    expect(PREMIUM_ONLY_AGENT_TONES.has("Gpt_62_Chat")).toBe(false);
+    expect(toneUsesToolAgent("Gpt_62_Chat")).toBe(true);
+    expect(requestUsesAgent("gpt-6.2", true)).toBe(true);
+    expect(requestUsesAgent("gpt-6.2", false)).toBe(false);
+  });
+});
+
+describe("MAI Flash (§76)", () => {
+  afterEach(() => {
+    delete process.env.M365_TRANSPORT;
+  });
+
+  it("routes mai-flash and mai-auto on the included scenario, with no budget in meteredBudgetOf", () => {
+    expect(getAvailableModels()).toContain("mai-flash");
+    expect(getAvailableModels()).toContain("mai-auto");
+    expect(getToneForModel("mai-flash")).toBe("Mai_Auto");
+    expect(getToneForModel("mai-auto")).toBe("Mai_Auto");
+    expect(PAID_SCENARIO_TONES.has("Mai_Auto")).toBe(false);
+    expect(getScenarioForModel("mai-flash")).toEqual(INCLUDED);
+    expect(getScenarioForModel("mai-auto")).toEqual(INCLUDED);
+    expect(getScenarioForTone("Mai_Auto")).toEqual(INCLUDED);
+    expect(meteredBudgetOf("mai-flash")).toBeNull();
+  });
+
+  it("sends its tool requests with the agent on Chathub and agent-less on StreamHub", () => {
+    resetAgentRoutes();
+    expect(AGENTLESS_TOOL_TONES.has("Mai_Auto")).toBe(false);
+    expect(PREMIUM_ONLY_AGENT_TONES.has("Mai_Auto")).toBe(false);
+    expect(toneUsesToolAgent("Mai_Auto")).toBe(true);
+    expect(requestUsesAgent("mai-flash", true)).toBe(true);
+    expect(requestUsesAgent("mai-flash", false)).toBe(false);
+    expect(STREAMHUB_MODELS.has("mai-flash")).toBe(false);
+
+    process.env.M365_TRANSPORT = "streamhub";
+    expect(getTurnRouting("mai-flash")).toEqual({ transport: "streamhub", ...getStreamHubScenario() });
+    expect(requestUsesAgent("mai-flash", true)).toBe(false);
+  });
+});
+
+describe("priority-access fallback IDs", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("uses the Chat model behind the backend and window tags for both budgets", () => {
+    vi.stubEnv("M365_OPUS_FALLBACK_MODEL", "gpt-6.2-sol(chat)_272k");
+    vi.stubEnv("M365_SONNET_FALLBACK_MODEL", "mai-flash(chat)");
+    expect(priorityAccessFallbackModel("opus")).toBe("gpt-6.2-sol");
+    expect(priorityAccessFallbackModel("sonnet-5.5")).toBe("mai-flash");
+  });
+
+  it("keeps bare fallbacks on Chat and checks the resolved model's budget", () => {
+    vi.stubEnv("M365_DEFAULT_BACKEND", "cowork");
+    vi.stubEnv("M365_OPUS_FALLBACK_MODEL", "gpt-6.2-sol");
+    expect(priorityAccessFallbackModel("opus")).toBe("gpt-6.2-sol");
+    vi.stubEnv("M365_OPUS_FALLBACK_MODEL", "claude-sonnet-5.5(chat)_640k");
+    expect(priorityAccessFallbackModel("opus")).toBeNull();
+  });
+
+  it("does not send an unknown backend tag as a literal Chat model", () => {
+    vi.stubEnv("M365_OPUS_FALLBACK_MODEL", "gpt-6.2-sol(foo)");
+    vi.stubEnv("M365_SONNET_FALLBACK_MODEL", "gpt-6.2-sol(foo)_272k");
+    expect(priorityAccessFallbackModel("opus")).toBeNull();
+    expect(priorityAccessFallbackModel("sonnet-5.5")).toBeNull();
+  });
+
+  it.each(["chat", "chat,cowork,code,word"])("declines non-Chat fallbacks with %s enabled", (backends) => {
+    vi.stubEnv("M365_BACKENDS", backends);
+    vi.stubEnv("M365_OPUS_FALLBACK_MODEL", "gpt-6.2-sol(cowork)_800k_credit");
+    vi.stubEnv("M365_SONNET_FALLBACK_MODEL", "gpt-6.2-sol(code)");
+    expect(priorityAccessFallbackModel("opus")).toBeNull();
+    expect(priorityAccessFallbackModel("sonnet-5.5")).toBeNull();
+    vi.stubEnv("M365_OPUS_FALLBACK_MODEL", "gpt-5.6(word)");
+    expect(priorityAccessFallbackModel("opus")).toBeNull();
   });
 });
 
@@ -358,6 +596,8 @@ describe("Opus routing", () => {
   it("knows which turns are metered — Opus 5.5's and Sonnet 5.5's, not Opus 4.8's or Sonnet 5's", () => {
     for (const id of ["claude-opus", "claude-opus-5", "claude-opus-5.5", "claude-opus-5[1m]"]) expect(meteredBudgetOf(id)).toBe("opus");
     for (const id of ["claude-sonnet-5.5", "claude-sonnet-5-5-20261001"]) expect(meteredBudgetOf(id)).toBe("sonnet-5.5");
+    // Sonnet 5.6 turns lower the same ClaudeSonnet55Query* keys (§80).
+    for (const id of ["claude-sonnet-5.6", "claude-sonnet-5-6-20261222"]) expect(meteredBudgetOf(id)).toBe("sonnet-5.5");
     for (const id of ["claude-opus-4.8", "claude-opus-4.5", "claude-opus-4-5-20251101", "claude-sonnet-5", "claude-sonnet", "gpt-6-think-deeper"]) {
       expect(meteredBudgetOf(id)).toBeNull();
     }
@@ -367,6 +607,15 @@ describe("Opus routing", () => {
     process.env.M365_SCENARIO = "OfficeWebPaidCopilot";
     expect(meteredBudgetOf("claude-sonnet")).toBe("sonnet-5.5");
     delete process.env.M365_SCENARIO;
+  });
+
+  it.each(["gpt-6.2", "mai-flash"])("accepts %s as the Opus fallback", (model) => {
+    vi.stubEnv("M365_OPUS_FALLBACK_MODEL", model);
+    try {
+      expect(priorityAccessFallbackModel("opus")).toBe(model);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("reads each budget's fallback env var, and refuses a metered model as the fallback", () => {
@@ -386,13 +635,15 @@ describe("Opus routing", () => {
     delete process.env.M365_SONNET_FALLBACK_MODEL;
   });
 
-  it("has no fallback for GPT-6.1 Sol's or GPT-6.2 Sol's budget, whatever the other variables say", () => {
+  it("has no fallback for the GPT-6.x Sol or GPT-6.3 Astra budgets, whatever the other variables say", () => {
     expect(PRIORITY_ACCESS_FALLBACK_ENV["gpt-6.1-sol"]).toBeUndefined();
     expect(PRIORITY_ACCESS_FALLBACK_ENV["gpt-6.2-sol"]).toBeUndefined();
+    expect(PRIORITY_ACCESS_FALLBACK_ENV["gpt-6.3-astra"]).toBeUndefined();
     process.env.M365_OPUS_FALLBACK_MODEL = "claude-opus-4.8";
     process.env.M365_SONNET_FALLBACK_MODEL = "claude-sonnet-5";
     expect(priorityAccessFallbackModel("gpt-6.1-sol")).toBeNull();
     expect(priorityAccessFallbackModel("gpt-6.2-sol")).toBeNull();
+    expect(priorityAccessFallbackModel("gpt-6.3-astra")).toBeNull();
     delete process.env.M365_OPUS_FALLBACK_MODEL;
     delete process.env.M365_SONNET_FALLBACK_MODEL;
   });
@@ -402,7 +653,7 @@ describe("Opus routing", () => {
     expect(requestUsesAgent("claude-opus-4.8", true)).toBe(false);
   });
 
-  it("knows the included Opus is premium-only on either path, and nothing else is", () => {
+  it("isPremiumOnlyModel is true for the included Opus only", () => {
     for (const id of ["claude-opus-4.8", "claude-opus-4.5", "claude-opus-4-8-20261001"]) expect(isPremiumOnlyModel(id)).toBe(true);
     for (const id of ["claude-opus", "claude-opus-5.5", "claude-sonnet", "gpt-6-sol"]) expect(isPremiumOnlyModel(id)).toBe(false);
   });
@@ -517,6 +768,25 @@ describe("StreamHub transport routing (§40)", () => {
     expect(getStreamHubScenario()).toEqual({ scenario: "officeweb", licenseType: "Premium" });
     process.env.M365_SCENARIO = "SomeOtherScenario";
     expect(getStreamHubScenario().scenario).toBe("SomeOtherScenario");
+  });
+
+  it("reads Work IQ's off spellings, not only 0 (#197)", () => {
+    for (const value of ["0", "false", "off", "no"]) {
+      process.env.M365_WORK_IQ = value;
+      try {
+        expect(getStreamHubScenario().scenario).toBe("OfficeWebPaidCopilot");
+      } finally {
+        delete process.env.M365_WORK_IQ;
+      }
+    }
+    for (const value of ["1", "true", "on", "yes"]) {
+      process.env.M365_WORK_IQ = value;
+      try {
+        expect(getStreamHubScenario().scenario).toBe("officeweb");
+      } finally {
+        delete process.env.M365_WORK_IQ;
+      }
+    }
   });
 
   it("takes the paid scenario with Work IQ off, as the web client's switch does (§64 F182)", () => {

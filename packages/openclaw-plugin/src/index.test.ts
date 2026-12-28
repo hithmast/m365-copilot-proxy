@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { generateOpenClawConfig, startForOpenClaw, type ProxyHandle } from "./index.js";
-import { getAvailableModels } from "@m365-copilot/core";
+import { getAvailableModels, getToneForModel } from "@m365-copilot/core";
 
 // --- Sample tools for integration tests ---
 
@@ -65,12 +65,39 @@ describe("generateOpenClawConfig", () => {
     // A reasoning tone even though its ID has no `-think-deeper` suffix (#23).
     expect(models.find((m) => m.id === "gpt-6-sol")?.reasoning).toBe(true);
     expect(models.find((m) => m.id === "gpt-6.1-sol")).toMatchObject({ name: "GPT-6.1 Sol", reasoning: true });
+    // Premium accounts only: a non-premium account is refused the model by licence (hypotheses §70).
+    expect(models.find((m) => m.id === "gpt-6.3-astra")).toMatchObject({ name: "GPT-6.3 Astra (premium)", reasoning: true });
+    // The selector's "GPT-6.2" item, a chat tone (`Gpt_62_Chat`) that sent no chain of thought; premium
+    // accounts only, like GPT-6.3 Astra (hypotheses §71).
+    expect(models.find((m) => m.id === "gpt-6.2")).toMatchObject({ name: "GPT-6.2 (premium)", reasoning: false });
+    // The selector's "MAI Flash" item (`Mai_Auto`), emits ChainOfThoughtSummary (hypotheses §76).
+    expect(models.find((m) => m.id === "mai-flash")).toMatchObject({ name: "MAI Flash", reasoning: true });
+    expect(models.find((m) => m.id === "mai-auto")).toMatchObject({ name: "MAI Flash", reasoning: true });
     expect(models.find((m) => m.id === "gpt-5.6-think-deeper")?.reasoning).toBe(true);
     // Gpt_5_6_Chat is a chat tone, not a reasoning one — it must not inherit
     // its sibling's `reasoning` flag just because the version number matches.
     expect(models.find((m) => m.id === "gpt-5.6-quick")?.reasoning).toBe(false);
     expect(models.find((m) => m.id === "think-deeper")?.reasoning).toBe(true);
     expect(models.find((m) => m.id === "quick")?.reasoning).toBe(false);
+  });
+
+  it.each([
+    ["gpt-5.5-think-deeper", "GPT-5.5 Think Deeper"],
+    ["gpt-6.2-sol", "GPT-6.2 Sol (premium)"],
+    ["gpt-6.2-astra", "GPT-6.2 Astra (premium)"],
+    ["gpt-6-astra", "GPT-6 Astra (premium)"],
+  ])("marks %s as a reasoning model, named %s (#212)", (id, name) => {
+    const models = generateOpenClawConfig().models.providers.m365.models;
+    expect(models.find((m) => m.id === id)).toMatchObject({ name, reasoning: true });
+  });
+
+  it("marks every _Reasoning tone and no _Chat tone as a reasoning model (#212)", () => {
+    const models = generateOpenClawConfig().models.providers.m365.models;
+    const wrong = models.filter(({ id, reasoning }) => {
+      const tone = getToneForModel(id);
+      return (tone.endsWith("_Reasoning") && !reasoning) || (tone.endsWith("_Chat") && reasoning);
+    });
+    expect(wrong.map((m) => m.id)).toEqual([]);
   });
 
   it("names the two Opus models apart — one tone, two models (§24, §36)", () => {

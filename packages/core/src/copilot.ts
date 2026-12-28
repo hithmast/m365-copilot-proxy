@@ -1,3 +1,4 @@
+import { envFlag, optionalEnvFlag } from "./env-flags.js";
 import { JwtClaims } from "./schemas.js";
 import type { MeteredBudget } from "./priority-access.js";
 import { createLogger } from "./log.js";
@@ -9,9 +10,10 @@ import { createLogger } from "./log.js";
 // H8.6) — a genuine non-Microsoft model at zero marginal cost.
 //
 // A tone is not always one model: `Claude_Sonnet` serves Claude Sonnet 4.6 on
-// the included scenario and Claude Sonnet 5.5 on the paid one (tone-probe
-// 2026-10-06, docs §26; it was Sonnet 5 until then). The scenario therefore has
-// to be derivable from the MODEL ID as well as the tone — see
+// the included scenario and the paid Sonnet on the paid one: Sonnet 5.6 on some
+// premium accounts since 2026-12-22 and Sonnet 5.5 on others (docs §80; Sonnet 5.5
+// since tone-probe 2026-10-06, docs §26, and Sonnet 5 until then). The scenario
+// therefore has to be derivable from the MODEL ID as well as the tone — see
 // PAID_SCENARIO_MODELS below.
 //
 // Microsoft retired the `*_Quick` tones: `Gpt_Quick` and `Gpt_5_{2,3,4}_Quick`
@@ -23,6 +25,17 @@ const MODEL_TONES: Record<string, string> = {
   // Default
   "m365-copilot": "magic",
   "auto": "magic",
+
+  // MAI Flash (`Mai_Auto`, listed as "MAI Flash" / Microsoft in the web
+  // client's model selector on accounts where it has rolled out; docs §76).
+  // Serves on the included scenario, with or without the tool agent (attaching
+  // the agent removes its remote Code Interpreter sandbox), and emits
+  // ChainOfThoughtSummary messages. On accounts whose selector does not list
+  // it, the validator still accepts the tone and serves the account/scenario's
+  // GPT fallback (2024-06 included, 2025-12 paid). No metering key exists for
+  // it in any account's map.
+  "mai-flash": "Mai_Auto",
+  "mai-auto": "Mai_Auto",
 
   // Generic modes. No unversioned tone survives: `Gpt_Quick`, `Gpt_Chat` and
   // `Gpt_Reasoning` are all REJECTED, so these pin to a versioned tone.
@@ -39,9 +52,15 @@ const MODEL_TONES: Record<string, string> = {
   "claude-sonnet": "Claude_Sonnet",
   "claude-sonnet-4.5": "Claude_Sonnet",
   "claude-sonnet-4.6": "Claude_Sonnet",
-  // Same tone, paid scenario: Claude Sonnet 5.5 (self-IDs "Claude Sonnet 5.5",
-  // knowledge cutoff 2026-01, since 2026-10-06). The scenario comes from
+  // Same tone, paid scenario: the paid Sonnet, which depends on the account. On
+  // one premium account it has been Claude Sonnet 5.6 since 2026-12-22 (self-IDs
+  // "Claude Sonnet 5.6", the selector titles it "Sonnet 5.6"); on another it was
+  // still Sonnet 5.5 the next day. Both lower the `ClaudeSonnet55Query*` keys
+  // (docs §80 F246), so `claude-sonnet-5.6` and `claude-sonnet-5.5` get the same
+  // model, the one the account has (`scripts/chathub-tones.mjs` says which). It
+  // was Sonnet 5.5 everywhere from 2026-10-06 (§26). The scenario comes from
   // PAID_SCENARIO_MODELS. Metered, like Opus 5.5 (METERED_BUDGETS).
+  "claude-sonnet-5.6": "Claude_Sonnet",
   "claude-sonnet-5.5": "Claude_Sonnet",
   // Sonnet 5 moved to a tone of its own when Sonnet 5.5 took over the paid
   // scenario of `Claude_Sonnet`: `Claude_Sonnet_5` is Sonnet 5 on the paid
@@ -57,7 +76,7 @@ const MODEL_TONES: Record<string, string> = {
   // cutoff 2026-06, since at least 2026-10-01; it was Opus 5, cutoff 2026-05,
   // in September). Metered
   // by a small daily + weekly priority-access budget (priority-access.ts). On
-  // the included scenario agent-less it deflects with a BotConnection apology —
+  // the included scenario agent-less it used to deflect with a BotConnection apology —
   // what the old "dead tone" reading (F23) was measuring. `claude-opus-5` is a
   // legacy alias: it reaches the same (paid) model.
   "claude-opus": "Claude_Opus",
@@ -67,8 +86,10 @@ const MODEL_TONES: Record<string, string> = {
   // "Claude Opus 4.8", cutoff 2026-01, 2026-10-13), outside the priority-access
   // budget. It replaced Opus 4.5 some time between 2026-10-04 and 2026-10-11,
   // and unlike Opus 4.5, which served only with the tool agent attached, it
-  // serves agent-less too; on a non-premium account it is the dead route either
-  // way (docs §36). `claude-opus-4.5` is a legacy alias for the same route.
+  // serves agent-less too; on a non-premium account it now returns
+  // `ClaudeUnavailableForLicense` on both paths (docs §72 F209; previously the
+  // dead route either way, §36). `claude-opus-4.5` is a legacy alias for the
+  // same route.
   "claude-opus-4.8": "Claude_Opus",
   "claude-opus-4.5": "Claude_Opus",
 
@@ -113,27 +134,34 @@ const MODEL_TONES: Record<string, string> = {
   // errors outright, rather than deflecting via BotConnection the way
   // `Gpt_5_6_Chat` did before its gate lifted (§12.15/§18 — those two states
   // are not the same thing, and only one of them can come good later), so
-  // there is no chat variant to map. Like `Claude_Opus`, this tone is
-  // entitlement-gated and only serves under the paid scenario; unlike Opus it
+  // there is no chat variant to map. Like `Claude_Opus`, this tone was
+  // entitlement-gated and only served under the paid scenario; unlike Opus it
   // is NOT separately metered (see PAID_SCENARIO_TONES below and docs §5).
+  // On 2026-12-15 on a premium account it served `DeepLeo` on both scenarios
+  // and over StreamHub `officeweb`, with and without the tool agent, self-IDed
+  // as `GPT 5.5` with a `2024-06` cutoff (5/6; `2025-08` once) and answered
+  // `unknown` to May 2025+ events on both scenarios (docs §72). A non-premium
+  // account is still refused it (`PremiumModelUnavailableForLicense`). Kept in
+  // PAID_SCENARIO_TONES and AGENTLESS_TOOL_TONES in case upstream restores GPT-6.
   "gpt-6-think-deeper": "Gpt_6_Reasoning",
 
   // GPT-6 Sol ("GPT 6.0 Sol" in the web client, which doesn't call it Think
   // Deeper — hence no `-think-deeper` suffix). Self-IDs as "GPT-6 reasoning
-  // model". Unlike `Gpt_6_Reasoning` it is NOT entitlement-gated: it serves on
-  // the included scenario on premium and non-premium accounts alike (#23,
-  // tone-probe 2026-10-02, 4/4 + 2/2), so it stays out of PAID_SCENARIO_TONES.
-  // What depends on the account is the tool agent — see
-  // PREMIUM_ONLY_AGENT_TONES. `Gpt_6_Sol_Chat` is accepted too and unmapped: on
-  // the included scenario it self-IDs as the GPT-5 chat model on both accounts,
-  // agent or not; on the paid scenario and over StreamHub's `officeweb` it
-  // self-IDs as GPT-6 reasoning, and the web client's "GPT-6" item sends it
-  // (docs §63 F179, F180, H63a).
+  // model" (on 2026-12-15: "Microsoft Copilot (version not disclosed); 2025-12"
+  // on both scenarios). Unlike `Gpt_6_Reasoning` it doesn't need the paid scenario:
+  // it serves on the included scenario on a premium account (#23, tone-probe
+  // 2026-10-02, 4/4 + 2/2; non-premium accounts are now refused by licence),
+  // so it stays out of PAID_SCENARIO_TONES. In October only the tool agent depended
+  // on the account — see PREMIUM_ONLY_AGENT_TONES. `Gpt_6_Sol_Chat` is accepted too
+  // and unmapped: on 2026-12-15 it gave a `2025-12` cutoff on both scenarios
+  // on a premium account (previously `2024-06` on included and GPT-6 reasoning
+  // on paid / StreamHub `officeweb`, docs §63 F179, F180, §72), and a
+  // non-premium account is refused it (`PremiumModelUnavailableForLicense`).
   "gpt-6-sol": "Gpt_6_Sol_Reasoning",
 
   // GPT-6.1 Sol ("GPT-6.1 Sol" in the web client). Routed like GPT-6 Sol: the
-  // included scenario, where it serves on premium and non-premium accounts
-  // alike, and the tool agent only on a premium account (PREMIUM_ONLY_AGENT_TONES;
+  // included scenario, which now serves it only to a premium account (docs §49 F146),
+  // and the tool agent only on a premium account (PREMIUM_ONLY_AGENT_TONES;
   // tone-probe + agent-tone-probe 2026-10-06, docs §27). The paid scenario
   // serves it too, but every paid turn spends the `GPT61Sol` priority-access
   // budget (40 a day, 75 a week); included turns don't, so it stays out of
@@ -150,24 +178,67 @@ const MODEL_TONES: Record<string, string> = {
   // GPT-6.2 Sol and GPT-6.2 Astra ("GPT-6.2 Sol" / "GPT-6.2 Astra" in the web
   // client since 2026-11-17; the picker marks Astra "Uses credits"). Picking
   // either sends its tone and no other model field (capture, docs §45 F120).
-  // Both serve on the included scenario, where the proxy keeps them, like
-  // GPT-6.1 Sol: the paid scenario's metering carries `GPT62SolQuery*` and
-  // `GPT62AstraQuery*` budgets (F121). On a premium account on 2026-11-28 a
-  // `Gpt_62_Sol_Reasoning` turn lowered `GPT62SolQueryDaily` and
-  // `GPT62SolQueryWeekly` by 1 on the included scenario as well as on the paid
-  // one and over StreamHub (§66 F186), so there the included scenario avoids no
-  // budget. Other accounts haven't been read (H66a), and meteredBudgetOf maps
-  // `gpt-6.2-sol` to no budget. Over StreamHub every Astra turn reports a
-  // charge to the user's Copilot credits; Sol's don't (F122). Both self-ID as
-  // "the GPT-6 reasoning model", as they do in the web client itself.
+  // Both are in PAID_SCENARIO_TONES since 2026-12-15 (docs §72): on a premium
+  // account, Chathub's paid scenario and StreamHub's `officeweb` serve the
+  // 2026 models (`Gpt_62_Sol_Reasoning` cutoff `2026-06`, knows May 2026
+  // events; `Gpt_62_Astra_Reasoning` cutoff `2026-05`, knows March 2026
+  // events; both emit two-message streamed reasoning commentary), whereas the
+  // included scenario downgrades both to a `2025-12` one-message model. Both
+  // work with the tool agent on the paid scenario while preserving their 2026
+  // cutoffs, and a non-premium account is refused both on the included scenario
+  // with or without the agent (`PremiumModelUnavailableForLicense`), while the
+  // paid scenario serves a non-premium account no model (§61 F171), so routing
+  // them on the paid scenario removes no route from any account. On a premium
+  // account each `Gpt_62_Sol_Reasoning` turn lowers `GPT62SolQueryDaily` and
+  // `GPT62SolQueryWeekly` by 1 on both scenarios (§66 F186, §72 F209), so the
+  // included scenario avoided no budget anyway; `Gpt_62_Astra_Reasoning` lowers
+  // no metering key on either scenario. Other accounts haven't been read
+  // (H66a), and meteredBudgetOf maps neither to a budget.
   "gpt-6.2-sol": "Gpt_62_Sol_Reasoning",
   "gpt-6.2-astra": "Gpt_62_Astra_Reasoning",
 
+  // GPT-6.2 (the web client's model selector lists `Gpt_62_Chat` as "GPT-6.2";
+  // docs §70 F196, §71). On a premium account on 2026-12-14 the tone served on
+  // Chathub's included and paid scenarios and over StreamHub's `officeweb`,
+  // agent-less on each and with the tool agent on both Chathub scenarios. On
+  // the paid scenario and under `officeweb` it self-IDed as GPT-6.2 with an
+  // April 2026 cutoff. On the included one it self-IDed as the GPT-5 chat model
+  // with a June 2024 cutoff, and, like `Gpt_5_5_Chat` there, answered "unknown"
+  // when asked who was elected pope in May 2025 (§71 F201, F202). So the tone
+  // is in PAID_SCENARIO_TONES. A non-premium account is refused it on every
+  // route (`PremiumModelUnavailableForLicense`). On that premium account no
+  // route's turn lowered a metering key, and no map of either kind of account
+  // had a key for the tone.
+  "gpt-6.2": "Gpt_62_Chat",
+
+  // GPT-6.3 Astra. StreamHub's validator rejected the tone on 2026-11-17 (docs
+  // §45 F121); on 2026-12-14 it served a premium account on Chathub's included
+  // and paid scenarios and over StreamHub, and self-IDed as the GPT-6 reasoning
+  // model with a 2025-12 cutoff (on 2026-12-15 both scenarios still reported
+  // 2025-12 and gave low-effort puzzle results on a premium account not billed
+  // in credits, §72, §73 F221). A non-premium account is refused it on both
+  // scenarios (`PremiumModelUnavailableForLicense`), and that account's metering
+  // map carries `GPT63AstraQuery*` at 0; a premium account's maps have no such
+  // key, and its turns lowered none (docs §70 F196). On 2026-12-15 the web
+  // client's selector listed it for an account billed in Copilot credits ("uses
+  // credits"), with thinking levels low … max (TONE_THINKING_LEVELS); that
+  // account's maps carry the keys at 0 and its turns are served all the same
+  // (§73). Routed on the paid scenario (PAID_SCENARIO_TONES): the included one
+  // doesn't work a problem out. The tool agent serves it on both scenarios on a
+  // premium account, and a non-premium account gets the licence refusal with the
+  // agent too, not the dead route (F197), so it is in neither agent set.
+  "gpt-6.3-astra": "Gpt_63_Astra_Reasoning",
+
   // GPT-6 Astra, a usage-billed (Copilot credits) model. Gated like
-  // `Gpt_6_Reasoning`: the BotConnection apology on the included scenario,
-  // served on the paid one (PAID_SCENARIO_TONES) and over StreamHub (F121). The
-  // web client's picker replaced it with GPT-6.2 Astra on 2026-11-17; the tone
-  // still serves.
+  // `Gpt_6_Reasoning` used to be: the BotConnection apology on the included
+  // scenario (3/3 on 2026-12-15), served on the paid one (PAID_SCENARIO_TONES)
+  // and over StreamHub (F121). On 2026-12-15 it solved 3/3 on the 8-house logic
+  // puzzle (median 234.9 s, `2025-12` cutoff verified through Nov 2025;
+  // strongest non-Claude tone and 2nd overall behind paid `Claude_Sonnet`,
+  // ahead of pooled paid `Claude_Opus` at 6/6 median 284.8 s and paid
+  // `Claude_Auto` at 5/6; tool agent supported on paid; docs §72).
+  // The web client's picker replaced it with GPT-6.2 Astra on 2026-11-17; the
+  // tone still serves.
   "gpt-6-astra": "Gpt_6_Astra_Reasoning",
 
   // Claude Fable 5.1 ("Fable 5.1" in the web client, marked "Uses credits").
@@ -214,14 +285,14 @@ export function getToneForModel(model: string): string {
   // string names Opus 4.8 (`claude-opus-4-8-…`, or a legacy `claude-opus-4-5-…`),
   // which goes to the included one.
   // Likewise an unmapped Sonnet 5 string (`claude-sonnet-5[1m]`, a dated
-  // `claude-sonnet-5-…`) goes to Sonnet 5's own tone; Sonnet 5.5 strings stay on
-  // `Claude_Sonnet` and get the paid scenario from isSonnet55Model.
+  // `claude-sonnet-5-…`) goes to Sonnet 5's own tone; Sonnet 5.6 and 5.5 strings
+  // stay on `Claude_Sonnet` and get the paid scenario from isSonnet55Model.
   // And an unmapped Fable string (a dated `claude-fable-5-1-…`) goes to
   // `Claude_Fable` rather than to Sonnet.
   if (/fable/i.test(model)) return "Claude_Fable";
   if (/opus/i.test(model)) return "Claude_Opus";
   if (/^claude/i.test(model)) {
-    return SONNET_5_PATTERN.test(model) && !SONNET_5_5_PATTERN.test(model) ? "Claude_Sonnet_5" : "Claude_Sonnet";
+    return SONNET_5_PATTERN.test(model) && !PAID_SONNET_PATTERN.test(model) ? "Claude_Sonnet_5" : "Claude_Sonnet";
   }
   // Unknown non-Claude model — do NOT silently fall back to magic (GPT).
   // That would serve GPT under a false name and land in confabulation.
@@ -231,13 +302,48 @@ export function getToneForModel(model: string): string {
   return MODEL_TONES["m365-copilot"];
 }
 
+// --- Thinking levels ----------------------------------------------------------
+//
+// The web client's model selector gives some items a `thinkingLevels` list
+// (RefreshNavPane, scripts/chathub-tones.mjs), and its request carries the
+// picked level as `thinkingLevel`, beside `tone`, on StreamHub and Chathub alike
+// (docs/hypotheses.md §73). A turn without one gets the item's default: medium
+// for GPT-6.3 Astra, high for Fable. The server takes any string there (an
+// unknown one answered as if none was sent), so only a tone's own levels go out.
+const LOW_TO_MAX: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+
+export const TONE_THINKING_LEVELS: Readonly<Record<string, readonly string[]>> = {
+  Gpt_63_Astra_Reasoning: LOW_TO_MAX,
+  Claude_Fable: LOW_TO_MAX,
+};
+
+/** The thinking levels a model's tone takes on Chat, lowest first; none for most. */
+export function thinkingLevelsForModel(model: string): readonly string[] {
+  return TONE_THINKING_LEVELS[getToneForModel(model)] ?? [];
+}
+
+/**
+ * The `thinkingLevel` a turn sends for a request's `reasoning_effort`: the
+ * effort itself when the tone takes it (`minimal` and `none` as `low`, and
+ * `ultra`, Codex's level above `max`, as the tone's highest); null for a tone
+ * without levels, no effort, or a value the tone doesn't take.
+ */
+export function thinkingLevelFor(tone: string, effort: string | undefined): string | null {
+  const levels = TONE_THINKING_LEVELS[tone];
+  const asked = effort?.trim().toLowerCase();
+  if (!levels || !asked) return null;
+  if (asked === "ultra") return levels.at(-1) ?? null;
+  const wanted = asked === "minimal" || asked === "none" ? "low" : asked;
+  return levels.includes(wanted) ? wanted : null;
+}
+
 // --- Scenario / licenseType routing -----------------------------------------
 //
 // The WS query string carries a `scenario` and a `licenseType`. We hardcoded
 // `OfficeWebIncludedCopilot` + `Starter` (what a seat-included Copilot web
-// client sends) for every turn. That silently caps which models the backend
-// will serve: `Claude_Opus` and `Gpt_6_Reasoning` are accepted as tones but
-// never reach a model on the included scenario — they return M365's canned
+// client sends) for every turn. That silently capped which models the backend
+// served: `Claude_Opus` and `Gpt_6_Reasoning` were accepted as tones, but at that
+// time never reached a model on the included scenario — they returned M365's canned
 // BotConnection apology, the "registered but dead" third state from §12.15.
 //
 // `scenario=OfficeWebPaidCopilot` is what unlocks them. `licenseType=Premium` is
@@ -280,41 +386,76 @@ const PAID_LICENSE_TYPE = "Premium";
  * `Claude_Auto` is here for `Claude_Sonnet_5`'s reason: the model it names,
  * Opus 5.5, answers on the paid scenario, and on the included one the tone
  * self-IDs as a GPT model, which nothing should map (docs §62).
+ *
+ * `Gpt_62_Chat` is here for the same reason: on the paid scenario it self-IDs
+ * as GPT-6.2, the model its selector item names, and on the included one it
+ * self-IDs as the GPT-5 chat model and, like `Gpt_5_5_Chat` there, didn't know
+ * who was elected pope in May 2025 (docs §71). Sending it here takes no route
+ * from any account: a non-premium account is refused the model on both
+ * scenarios.
+ *
+ * `Gpt_62_Sol_Reasoning` and `Gpt_62_Astra_Reasoning` are here for the same
+ * reason (docs §72, 2026-12-15): on the paid scenario (and StreamHub
+ * `officeweb`) they serve their 2026 models (`2026-06` and `2026-05`, verified
+ * against 2026 events without Bing, with two-message streamed commentary and
+ * deeper logic-puzzle reasoning), while on the included scenario both downgrade
+ * to a `2025-12` one-message model. `Gpt_62_Sol_Reasoning` spends its
+ * `GPT62SolQuery*` budget on both scenarios, `Gpt_62_Astra_Reasoning` lowers no
+ * metering key on either, and a non-premium account is refused both tones on
+ * the included scenario (`PremiumModelUnavailableForLicense`) and served no
+ * model on the paid scenario (§61 F171), so no account loses a route.
+ *
+ * `Gpt_63_Astra_Reasoning` too: on the included scenario it answered a counting
+ * problem in about 5 s without working it out, at every thinking level, and on
+ * the paid one (and under StreamHub's `officeweb`) it reasoned for 90 s or more
+ * at `max` and solved it (docs §73). A non-premium account is refused it on
+ * both scenarios (§70 F196).
  */
 export const PAID_SCENARIO_TONES: ReadonlySet<string> = new Set([
   "Claude_Opus",
   "Claude_Sonnet_5",
   "Gpt_6_Reasoning",
   "Gpt_6_Astra_Reasoning",
+  "Gpt_62_Sol_Reasoning",
+  "Gpt_62_Astra_Reasoning",
   "Claude_Auto",
+  "Gpt_62_Chat",
+  "Gpt_63_Astra_Reasoning",
 ]);
 
 /**
  * Model IDs that need the paid scenario even though their TONE does not.
  *
  * `Claude_Sonnet` is one tone and two models: Sonnet 4.6 on the included
- * scenario, Sonnet 5.5 on the paid one. PAID_SCENARIO_TONES can't express that
- * (it would drag `claude-sonnet` onto Sonnet 5.5 too), so the choice lives on
- * the model ID. Unmapped strings a client may send for the same model
- * (`claude-sonnet-5.5[1m]`, a dated `claude-sonnet-5-5-…`) are caught by
- * SONNET_5_5_PATTERN rather than silently served by Sonnet 4.6.
+ * scenario, the paid Sonnet on the paid one (Sonnet 5.6 on some premium accounts
+ * since 2026-12-22, Sonnet 5.5 on others, docs §80 F246).
+ * PAID_SCENARIO_TONES can't express that (it would drag `claude-sonnet` onto the
+ * paid model too), so the choice lives on the model ID. Unmapped strings a client
+ * may send for the same model (`claude-sonnet-5.6[1m]`, a dated
+ * `claude-sonnet-5-6-…`, the older `-5-5-` ones) are caught by
+ * PAID_SONNET_PATTERN rather than silently served by Sonnet 4.6.
  */
 export const PAID_SCENARIO_MODELS: ReadonlySet<string> = new Set([
+  "claude-sonnet-5.6",
   "claude-sonnet-5.5",
 ]);
-// `sonnet-5.5`, `sonnet-5-5`, `sonnet5_5`, `sonnet 5.5`, and anything after it —
-// but not a dated `sonnet-5-2026…` and not a hypothetical `sonnet-5.50`.
-const SONNET_5_5_PATTERN = /sonnet[-_ ]?5[-_. ]5(?!\d)/i;
+// `sonnet-5.6` or `sonnet-5.5`, `sonnet-5-6`, `sonnet5_5`, `sonnet 5.6`, and
+// anything after it — but not a dated `sonnet-5-2026…` and not a hypothetical
+// `sonnet-5.50`.
+const PAID_SONNET_PATTERN = /sonnet[-_ ]?5[-_. ][56](?!\d)/i;
 // `sonnet-5`, `sonnet5`, `sonnet_5`, `sonnet 5`, and anything after it — but
 // not `sonnet-4.5` / `sonnet-4-5` (the digit after the separator is 4), not a
 // hypothetical `sonnet-50`, and not a dotted minor version (`sonnet-5.1`), which
-// is some other model. Matches `sonnet-5-5` too: test SONNET_5_5_PATTERN first.
+// is some other model. Matches `sonnet-5-6` too: test PAID_SONNET_PATTERN first.
 const SONNET_5_PATTERN = /sonnet[-_ ]?5(?!\d|\.\d)/i;
 
-/** True when this model ID is Claude Sonnet 5.5, i.e. `Claude_Sonnet` + paid scenario. */
+/**
+ * True when this model ID is the paid scenario's `Claude_Sonnet`: Claude Sonnet
+ * 5.6 or 5.5, by account (docs §80 F246). The name stays, for its callers.
+ */
 export function isSonnet55Model(model: string): boolean {
   return PAID_SCENARIO_MODELS.has(model) ||
-    (getToneForModel(model) === "Claude_Sonnet" && SONNET_5_5_PATTERN.test(model));
+    (getToneForModel(model) === "Claude_Sonnet" && PAID_SONNET_PATTERN.test(model));
 }
 
 /** True when this model ID is Claude Sonnet 5, i.e. the `Claude_Sonnet_5` tone. */
@@ -357,15 +498,17 @@ export function isIncludedOpusModel(model: string): boolean {
 // GPT chat path won't act without it. Some tones must NOT get it:
 //
 // - Claude tones tool-call reliably agent-less (F23), and a non-premium
-//   account's agent path doesn't serve Claude at all — a dead route
-//   (BotConnection, `result: InternalError`), hypotheses §22 F44. The
+//   account's agent path doesn't serve Claude at all — a dead route in October
+//   (BotConnection, `result: InternalError`; hypotheses §22 F44), a licence
+//   refusal now, with the agent or without it (§49 F146, §72 F209). The
 //   exception is `Claude_Opus` (AGENT_CLAUDE_TONES).
-// - `Gpt_6_Reasoning` doesn't serve with the agent attached on any account:
-//   the same dead route, 4/4 across a premium and a non-premium account, while
-//   the same tone agent-less answers as GPT-6 (§22 F45, #41). Its bench score
-//   (24/30, §17) was measured agent-less.
+// - `Gpt_6_Reasoning` didn't serve with the agent attached on any account in
+//   October: the same dead route, 4/4 across a premium and a non-premium
+//   account, while the same tone agent-less answered as GPT-6 (§22 F45, #41).
+//   Its bench score (24/30, §17) was measured agent-less.
 // - Tones in PREMIUM_ONLY_AGENT_TONES take the agent only on a premium
-//   account; on a non-premium one it's the same dead route, learned at runtime.
+//   account; on a non-premium one it was the same dead route, learned at
+//   runtime, and is now a licence refusal, as for Claude.
 //
 // Listed by exact tone. Check a new tone with `scripts/agent-tone-probe.mjs`
 // on BOTH kinds of account before deciding which side it belongs on.
@@ -389,7 +532,8 @@ export const AGENTLESS_TOOL_TONES: ReadonlySet<string> = new Set([
  *   There is no agent-less fallback to learn (it isn't in
  *   PREMIUM_ONLY_AGENT_TONES): a non-premium account can't reach either model
  *   at all — the paid scenario is unlicensed there (F46), and the included one
- *   is dead with and without the agent (isPremiumOnlyModel).
+ *   refuses the tone by licence, with the agent and without it (§72 F209;
+ *   isPremiumOnlyModel).
  *
  * Not `Claude_Sonnet` or `Claude_Sonnet_5` (docs §30, benched on a premium
  * account, where their agent route serves). The agent takes Sonnet 4.6,
@@ -407,9 +551,11 @@ export const AGENT_CLAUDE_TONES: ReadonlySet<string> = new Set([
 
 /**
  * Tones whose agent route serves only on a PREMIUM account (a paid Microsoft
- * 365 Copilot seat). On a non-premium account the agent-attached turn is a
+ * 365 Copilot seat). On a non-premium account the agent-attached turn was a
  * dead route — BotConnection apology, final `result: InternalError`, no
- * content — while the same tone agent-less serves normally.
+ * content — while the same tone agent-less served normally (October 2026; M365
+ * now refuses such an account both tones by licence either way, docs §49 F146,
+ * #237).
  *
  * - `Gpt_6_Sol_Reasoning`: agent attached, premium serves GPT-6 on both
  *   scenarios (4/4), non-premium is dead (2/2) (#23, agent-tone-probe
@@ -421,9 +567,9 @@ export const AGENT_CLAUDE_TONES: ReadonlySet<string> = new Set([
  * Nothing on the token says which kind of account this is, so the proxy finds
  * out by trying: the first tool request on such a tone carries the agent, and
  * an `InternalError` with no content marks the route dead for the rest of the
- * process (`noteAgentRouteDead`). The request is re-sent agent-less, so the
- * client never sees the failure. A non-premium account pays one ~3 s dead turn
- * per tone per process; `M365_FORCE_AGENT=0` skips even that.
+ * process (`noteAgentRouteDead`). The request is re-sent agent-less. That no
+ * longer helps a non-premium account: the licence refusal isn't an
+ * `InternalError`, comes without the agent too, and ends in a 502 (#155).
  *
  * The premium account ALSO gets that exact wire state now and then, as a
  * one-off: same BotConnection apology, same `InternalError`, mid-conversation
@@ -477,13 +623,12 @@ export function toneUsesToolAgent(tone: string): boolean {
 
 /**
  * The agent decision for one tool request, with the `M365_FORCE_AGENT`
- * override applied: `1` always attaches it, `0` never does, anything else
- * leaves it to toneUsesToolAgent.
+ * override applied: `1` (or `true`/`on`/`yes`) always attaches it, `0` (or
+ * `false`/`off`/`no`) never does, anything else leaves it to toneUsesToolAgent.
  */
 export function toolRequestUsesAgent(tone: string): boolean {
-  const force = process.env.M365_FORCE_AGENT;
-  if (force === "1") return true;
-  if (force === "0") return false;
+  const force = optionalEnvFlag("M365_FORCE_AGENT");
+  if (force !== undefined) return force;
   return toneUsesToolAgent(tone);
 }
 
@@ -594,15 +739,29 @@ export function getStreamHubScenario(): ScenarioRouting {
  * built-in BizChat entry (`bizchat-as-gpt-scenario`, session.ts). With Work IQ on,
  * the client's default and the proxy's, M365 searches the user's work files
  * (OneDrive, SharePoint) on its own and answers from them, other people's
- * documents included (hypotheses §64 F182). On unless set to 0/off/false.
+ * documents included (hypotheses §64 F182). On unless set to 0/false/off/no.
  */
 export function workIqEnabled(): boolean {
-  const v = process.env.M365_WORK_IQ?.trim().toLowerCase();
-  return !(v === "0" || v === "off" || v === "false");
+  return envFlag("M365_WORK_IQ", true);
 }
 
 /** The included scenario: the one a non-premium account is served under. */
 export const INCLUDED_SCENARIO = DEFAULT_SCENARIO;
+
+/** A tone and the connection a turn on it goes out on. */
+export interface TurnRoute extends ScenarioRouting {
+  tone: string;
+  transport: Transport;
+}
+
+/**
+ * The route of a turn sent for its metering map alone (session.ts `readMetering`):
+ * the paid scenario, whose maps have every key of the account, over Chathub, since
+ * StreamHub's turns carry no map, on a tone that no model answers there. M365
+ * refuses the turn itself (`contentOrigin: "BotConnection"`) in about 2 s, and it
+ * lowers no key (2026-12-22, docs/hypotheses.md §78 F237).
+ */
+export const METERING_ROUTE: TurnRoute = { tone: "Grok_Auto", transport: "chathub", scenario: PAID_SCENARIO, licenseType: PAID_LICENSE_TYPE };
 
 /**
  * The transport and `scenario`/`licenseType` pair a turn for this model goes
@@ -618,11 +777,13 @@ export function getTurnRouting(model: string): ScenarioRouting & { transport: Tr
 }
 
 /**
- * Whether this model ID is served only on a premium account (a paid Microsoft
- * 365 Copilot seat), on either path: on any other account every turn is the
- * dead route — BotConnection apology, final `result: InternalError` — with the
- * agent and without it, so there is nothing to fall back to. Today that's the
- * included scenario's Opus (Opus 4.8; docs §24, §36).
+ * Whether this model ID is the included scenario's Opus (Opus 4.8; docs §24, §36).
+ * In October every turn on it from an account without premium (a paid Microsoft
+ * 365 Copilot seat) was the dead route — BotConnection apology, final `result:
+ * InternalError` — with the agent and without it, so there was nothing to fall
+ * back to. M365 now refuses such an account every Claude and GPT-6.x model by
+ * licence instead (docs §49 F146, §72 F209), which the handler doesn't read yet
+ * (#155).
  */
 export function isPremiumOnlyModel(model: string): boolean {
   return isIncludedOpusModel(model);
@@ -652,11 +813,12 @@ export function getScenarioForTone(tone: string): ScenarioRouting {
 }
 
 /**
- * The scenario a MODEL ID must be requested under: paid when its tone is
- * entitlement-gated (Opus, Sonnet 5, GPT-6) or when the ID itself selects the
- * paid model behind a shared tone (Sonnet 5.5); included when the ID selects
- * the included model behind a paid tone (Opus 4.8). This is what session.ts
- * routes on.
+ * The scenario a MODEL ID must be requested under: paid when its tone is in
+ * `PAID_SCENARIO_TONES` (Opus, Sonnet 5, GPT-6, GPT-6 Astra, GPT-6.2 Sol,
+ * GPT-6.2 Astra, `Claude_Auto`, GPT-6.2, GPT-6.3 Astra) or when the ID itself
+ * selects the paid model behind a shared tone (Sonnet 5.5); included when the
+ * ID selects the included model behind a paid tone (Opus 4.8). This is what
+ * session.ts routes on.
  */
 export function getScenarioForModel(model: string): ScenarioRouting {
   if (isIncludedOpusModel(model)) return routing(false);
@@ -666,7 +828,8 @@ export function getScenarioForModel(model: string): ScenarioRouting {
 /**
  * The priority-access budget this model's turns draw on, or null when it isn't
  * metered: Opus on the paid scenario (Opus 5.5) and `Claude_Sonnet` on the paid
- * scenario (Sonnet 5.5). Opus 4.8, Sonnet 4.6 and Sonnet 5 aren't metered.
+ * scenario (Sonnet 5.5, or 5.6 on some accounts, on the same keys). Opus 4.8,
+ * Sonnet 4.6 and Sonnet 5 aren't metered.
  * Follows the scenario the request will really use, `M365_SCENARIO` included.
  */
 export function meteredBudgetOf(model: string): MeteredBudget | null {
@@ -677,26 +840,11 @@ export function meteredBudgetOf(model: string): MeteredBudget | null {
   return null;
 }
 
-/** The env var naming a budget's fallback model. GPT-6.1 Sol's and GPT-6.2 Sol's budgets have none. */
+/** The env var naming a budget's fallback model. The GPT-6.x Sol and GPT-6.3 Astra budgets have none. */
 export const PRIORITY_ACCESS_FALLBACK_ENV: Readonly<Partial<Record<MeteredBudget, string>>> = {
   opus: "M365_OPUS_FALLBACK_MODEL",
   "sonnet-5.5": "M365_SONNET_FALLBACK_MODEL",
 };
-
-/**
- * The model to serve a metered request with once its priority-access budget is
- * used up, instead of a 429: `M365_OPUS_FALLBACK_MODEL` for Opus 5.5 (typically
- * `claude-opus-4.8`), `M365_SONNET_FALLBACK_MODEL` for Sonnet 5.5 (typically
- * `claude-sonnet-5`). Opt-in, because it swaps the model: the response's
- * `model` field then names the one that answered. Ignored when it names a
- * metered model itself. Null for a budget with no such variable.
- */
-export function priorityAccessFallbackModel(budget: MeteredBudget): string | null {
-  const name = PRIORITY_ACCESS_FALLBACK_ENV[budget];
-  const v = name ? process.env[name]?.trim() : undefined;
-  if (!v || meteredBudgetOf(v)) return null;
-  return v;
-}
 
 export function getAvailableModels(): string[] {
   return Object.keys(MODEL_TONES);
@@ -760,7 +908,8 @@ export interface CopilotStream {
   result?: { value: string; errorCode?: string; message?: string } | null;
   /** The final item's `throttling.metering` as `{budget: remainingAllowance}`
    *  (e.g. `ClaudeOpusQueryDaily`, `ClaudeOpusQuery75`), read after the turn.
-   *  Paid-scenario turns only (docs §24 F55). */
+   *  Paid-scenario turns only (docs §24 F55). On a turn of an Office app's agent,
+   *  what is known to be left of that app's allowances after it (metering.ts). */
   metering?: Record<string, number> | null;
   /** True if the model triggered a native custom action this turn (H-NATIVE-6). */
   sawAction?: boolean;
@@ -771,4 +920,8 @@ export interface CopilotStream {
   /** The model's chain of thought this turn (`ChainOfThoughtSummary` messages,
    *  joined by blank lines); empty when the model sent none. */
   reasoning?: string;
+  /** An Office app's agent answered in another conversation than the one the turn
+   *  was sent into: the server no longer had that one, so the turn was read
+   *  without its history (office-agent.ts). */
+  conversationLost?: boolean;
 }

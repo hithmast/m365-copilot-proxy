@@ -8,6 +8,7 @@ import {
   buildSpecMap,
   formatFencedToolDefinitions,
   findShellTool,
+  findRecognizedShellTool,
   hostPlatformNote,
   shellDialect,
   findWriteTool,
@@ -21,6 +22,12 @@ import {
   transcriptStyleForVariant,
   codeModeShellScript,
   unwrapCodeModeShellScript,
+  unwrapToolTextBlocks,
+  withToolTextOpenersAlone,
+  unreadableToolFenceAt,
+  textAroundToolCalls,
+  fencedCallNames,
+  type LeftOutBlock,
 } from "./fenced.js";
 import type { ToolDef } from "./tools.js";
 
@@ -319,6 +326,34 @@ describe("fence shapes the models write", () => {
     expect(cmds("```bash\ncat <<<'x' > a\n```Then I will check the file contents.")).toEqual([{ command: "cat <<<'x' > a" }]);
   });
 
+  // #196: a bare fence inside an open heredoc belongs to the heredoc text, not
+  // to the outer tool fence.
+  it("keeps a bare fence inside an open heredoc from cutting off the tool call (#196)", () => {
+    for (const innerFence of ["```", "````"]) {
+      const command = [
+        "cat > SAMPLE.md <<'EOF'",
+        "# Sample",
+        innerFence,
+        "wordcount notes.txt",
+        innerFence,
+        "After the block.",
+        "EOF",
+        "head -3 SAMPLE.md",
+      ].join("\n");
+      const text = `I will create the file.\n\n\`\`\`bash\n${command}\n\`\`\``;
+      expect(cmds(text)).toEqual([{ command }]);
+    }
+    // Truncated heredoc with no closing delimiter must stay unclosed and ask again.
+    const truncated = "```bash\ncat > README.md <<'EOF'\n# Title\n```\nwordcount notes.txt";
+    expect(cmds(truncated)).toEqual([]);
+    expect(unreadableToolFence(truncated, specs)?.name).toBe("bash");
+    // Indented <<-EOF heredoc with a bare fence inside closes cleanly after \tEOF.
+    const dashed = "cat > a.md <<-EOF\n\t# Title\n\t```\n\tline\n\t```\n\tEOF\necho done";
+    expect(cmds(`\`\`\`bash\n${dashed}\n\`\`\``)).toEqual([{ command: dashed }]);
+    // Non-tool blocks still close at a bare fence even if their text contains <<EOF.
+    expect(cmds("```markdown\n<<'EOF'\n```\n```bash\nls\n```")).toEqual([{ command: "ls" }]);
+  });
+
   it("doesn't take a line that reads as prose for an opener, unless it names a tool", () => {
     expect(cmds("```Here is the plan for you\n1. List the files\n```bash\nls -la\n```")).toEqual([{ command: "ls -la" }]);
     expect(cmds("```bash run this one first\nls -la\n```")).toEqual([{ command: "ls -la" }]);
@@ -367,6 +402,39 @@ describe("fence shapes the models write", () => {
     expect(unreadableToolFence(text, specs)).toEqual({ name: "write_file", reason: "its closing ``` never came on a line of its own" });
   });
 
+  it("scans a glued repeat consistently and keeps a distinct next command", () => {
+    const command = "ls -la";
+    const first = `\`\`\`bash\n${command}\n`;
+    const glued = `${first}\`\`\`\`\`\`bash\n${command}\n\`\`\``;
+    expect(cmds(glued)).toEqual([{ command }]);
+    expect(fencedCallNames(glued, specs)).toEqual(["bash"]);
+    expect(findFirstToolFence(glued, specs)).toEqual({ start: 0, end: glued.length });
+
+    expect(cmds(`${first}\`\`\`\`\`\`bash\n${command}\n\`\`\`\`\`\``)).toEqual([{ command }]);
+    expect(cmds(`${first}\`\`\`\`\`\`bash\n${command}\n`)).toEqual([{ command }]);
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\`\n\`\`\`bash\n${command}\n\`\`\``)).toEqual([
+      { command },
+      { command },
+    ]);
+
+    const different = `${first}\`\`\`\`\`\`bash\ncat notes.txt\n\`\`\``;
+    expect(cmds(different)).toEqual([{ command: "ls -la" }, { command: "cat notes.txt" }]);
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\`\n\`\`\`bash\ncat notes.txt\n\`\`\``)).toEqual([
+      { command: "ls -la" },
+      { command: "cat notes.txt" },
+    ]);
+    expect(cmds(`\`\`\`bash\nls -la</bash>\n\`\`\`\`\`\`bash\n${command}\n\`\`\``)).toEqual([{ command }]);
+  });
+
+  it("does not split an empty shell block or a glued-looking line inside a heredoc", () => {
+    const empty = "```bash\n``````bash\nls -la\n```";
+    expect(cmds(empty)).toEqual([]);
+
+    const cut = "```bash\ncat > README.md <<'EOF'\n# Usage\n```python\nprint(1)\n``````bash\nnpm test\n```\nEOF\n```";
+    expect(cmds(cut)).toEqual([]);
+    expect(unreadableToolFence(cut, specs)?.name).toBe("bash");
+  });
+
   it("reads a lone longer tool opener inside a call as body, unless its run holds a closer and an opener", () => {
     // Nested, the ````bash line left the call open, and the re-ask's reason didn't fit: the call's ``` did come.
     const command = "cat >> notes.md <<'EOF'\n````bash\nEOF";
@@ -401,6 +469,24 @@ describe("fence shapes the models write", () => {
   });
 });
 
+describe("a sample fence with a zero-width character after the backticks (#195)", () => {
+  for (const [name, z] of [["U+200B", "\u200B"], ["U+200C", "\u200C"], ["U+200D", "\u200D"], ["U+2060", "\u2060"], ["U+FEFF", "\uFEFF"]]) {
+    const sample = `\`\`\`${z}bash\necho hi\n\`\`\`${z}`;
+
+    it(`closes on ${name}, so a later tool block is a call`, () => {
+      const reply = `Type this:\n${sample}\n\n\`\`\`bash\nls\n\`\`\``;
+      const { calls } = parseFencedToolCalls(reply, specs);
+      expect(calls.map((c) => JSON.parse(c.function.arguments))).toEqual([{ command: "ls" }]);
+    });
+
+    it(`leaves no block open after a second sample (${name})`, () => {
+      const reply = `Type this:\n${sample}\n\n~~~markdown\n\`\`\`bash\nls\n\`\`\`\n~~~`;
+      expect(parseFencedToolCalls(reply, specs).calls).toHaveLength(0);
+      expect(unreadableToolFence(reply, specs)).toBeFalsy();
+    });
+  }
+});
+
 describe("unreadableToolFence", () => {
   const why = (text: string) => unreadableToolFence(text, specs);
 
@@ -413,6 +499,16 @@ describe("unreadableToolFence", () => {
   it("names an edit fence without its markers, and a reply that is one line of fence", () => {
     expect(why("```edit_file\npath: a.py\njust some text\n```")?.reason).toBe("its SEARCH/REPLACE markers are missing");
     expect(why("```bash ls -la```")).toEqual({ name: "bash", reason: "it was written on one line" });
+  });
+
+  it("names a one-line fence only when it is all that the reply holds, in the blocks left out of the text too (hyp §69 F194)", () => {
+    // The caller left a ```reply block out of the text: the reply holds prose, and the fence beside it is inline code.
+    const reply = "```reply\nThe command prints the working directory.\n```\n\n```bash pwd```";
+    expect(unreadableToolFence("\n\n```bash pwd```", specs, reply)).toBeNull();
+    expect(unreadableToolFence("```bash pwd```", specs, "  ```bash pwd```\n")).toEqual({ name: "bash", reason: "it was written on one line" });
+    // The other reasons are about one block, wherever it stands in the reply.
+    expect(unreadableToolFence("\n\n```bash\nls -la", specs, "```reply\nI'll list the files.\n```\n\n```bash\nls -la")?.reason)
+      .toBe("its closing ``` never came on a line of its own");
   });
 
   it("is null when a call parses, or when nothing was a tool call", () => {
@@ -866,6 +962,26 @@ describe("defaultFramingForTone", () => {
     }
   });
 
+  it("gives gpt-6.3-astra relay_batch: it tied relay on solves and took 26% fewer bench turns (§70 F200)", () => {
+    expect(defaultFramingForTone("Gpt_63_Astra_Reasoning")).toBe("relay_batch");
+    expect(defaultFramingForModel("gpt-6.3-astra")).toBe("relay_batch");
+  });
+
+  it("gives gpt-6.2 relay_batch: it tied relay on solves and took 19% fewer bench turns, 41% fewer in pi (§71 F206)", () => {
+    // The `<system>`-tagged framings, baseline among them, gave up on 25 of 50 tasks (F205).
+    expect(defaultFramingForTone("Gpt_62_Chat")).toBe("relay_batch");
+    expect(defaultFramingForModel("gpt-6.2")).toBe("relay_batch");
+    // The other chat tones keep baseline.
+    expect(defaultFramingForTone("Gpt_5_5_Chat")).toBeUndefined();
+    expect(defaultFramingForModel("gpt-5.5")).toBeUndefined();
+  });
+
+  it("gives mai-flash / mai-auto (Mai_Auto) relay_batch: won with the agent (10/10 vs 5/10, p = 0.033) and agent-less (§76)", () => {
+    expect(defaultFramingForTone("Mai_Auto")).toBe("relay_batch");
+    expect(defaultFramingForModel("mai-flash")).toBe("relay_batch");
+    expect(defaultFramingForModel("mai-auto")).toBe("relay_batch");
+  });
+
   it("gives both Opus models relay_batch — no jailbreak trips, and fewest turns (§24 F56, F60)", () => {
     // minimal 12/30 and baseline 8/30 tasks Disengaged, the user-voice relays 0.
     // relay_batch: 2.30 turns per bench task vs relay's 3.65 — and Opus 5.5's
@@ -887,6 +1003,68 @@ describe("defaultFramingForTone", () => {
     expect(out).not.toContain("one command at a time");
     expect(out).toMatch(/sandbox/);
     expect(transcriptStyleForVariant("relay_batch").framingTag).toBeNull();
+  });
+
+  it("makes the block the answer to each message in relay_answer, with relay_batch's batching and user voice (§78 F240)", () => {
+    const out = formatFencedToolDefinitions([bash, readFile], "relay_answer");
+    expect(out).toContain("Your answer to each of my messages is just a single ```bash block (or one of the other tool blocks below): what I should run next.");
+    expect(out).toContain("put as much as you can into one block");
+    expect(out).toContain("Once the output shows that the task is complete, your answer is one sentence that says so, with no block.");
+    expect(out).toContain("when I only ask you for words (an explanation, an opinion, a text, a command that I only want to read), your answer is just those words, with no block.");
+    expect(out).not.toContain("Each time you want something run");
+    expect(transcriptStyleForVariant("relay_answer")).toEqual(transcriptStyleForVariant("relay_batch"));
+    expect(formatFencedToolDefinitions([readFile], "relay_answer")).toBe(formatFencedToolDefinitions([readFile], "relay"));
+  });
+
+  it("adds registered-skill guidance to relay only when the skill tool is present", () => {
+    const skill: ToolDef = {
+      type: "function",
+      function: {
+        name: "skill",
+        description: "Load an available skill by ID.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+    };
+    const out = formatFencedToolDefinitions([bash, skill], "relay_skill");
+
+    expect(out).toContain("use the provided `skill` tool with that skill's ID");
+    expect(out).toContain("```skill\n<id>\n```");
+    expect(out).toContain("Please don't use your own sandbox tools");
+    expect(out).not.toContain("put as much as you can into one block");
+    expect(transcriptStyleForVariant("relay_skill").framingTag).toBeNull();
+    expect(formatFencedToolDefinitions([bash], "relay_skill")).toBe(formatFencedToolDefinitions([bash], "relay"));
+  });
+
+  it("prioritizes explicitly mentioned and attached skills", () => {
+    const skill: ToolDef = {
+      type: "function",
+      function: {
+        name: "skill",
+        description: "Load a registered skill.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+    };
+    const output = formatFencedToolDefinitions([bash, skill], "relay_skill_explicit");
+    expect(output).toContain("registered skill in natural language");
+    expect(output).toContain("@skill-id");
+    expect(output).toContain("$skill-id");
+    expect(output).toContain("$HOME or $PATH");
+    expect(output).toContain("already supplied complete instructions");
+    expect(output).toContain("client-provided skill loader");
+    expect(output).toContain("terminal relay applies to shell execution");
+    expect(output).toContain("Use client-provided tools directly");
+    expect(output).toContain("web search, repository search, and skill loading");
+    expect(output).toContain("Do not substitute shell commands or scripts");
+    expect(output).toContain("prerequisites, required inputs, and execution constraints");
+    expect(output).not.toContain("issue number");
+    expect(output).not.toContain("owner/repository");
+    expect(output).toContain("Please don't use your own sandbox tools");
+    expect(output).toContain("```skill\n<id>\n```");
+    expect(output).toContain("If a requested skill is unavailable");
+    expect(formatFencedToolDefinitions([bash], "relay_skill_explicit")).toBe(
+      formatFencedToolDefinitions([bash], "relay"),
+    );
+    expect(transcriptStyleForVariant("relay_skill_explicit").framingTag).toBeNull();
   });
 
   it("asks for batching only when there's a shell to batch in — otherwise it is relay (§25 H25b)", () => {
@@ -912,6 +1090,7 @@ describe("defaultFramingForTone", () => {
       expect(formatFencedToolDefinitions([bash], "relay")).toContain("reply with one short sentence in the first person about your next step (\"I'll …\"), then the command in a single ```bash block");
       process.env.M365_NARRATE = "comment";
       expect(formatFencedToolDefinitions([bash], "relay_batch")).toContain("opening it with a one-line # comment that says what it does. I'll run it");
+      expect(formatFencedToolDefinitions([bash], "relay_answer")).toContain("Your answer to each of my messages is just a single ```bash block (or one of the other tool blocks below), opening it with a one-line # comment that says what it does: what I should run next.");
     });
 
     it("asks nothing extra of a shell-less toolset", () => {
@@ -947,7 +1126,7 @@ describe("defaultFramingForTone", () => {
   });
 
   it("gives GPT-6 Sol relay_batch on both of its paths, agent and agent-less (#23, docs §28)", () => {
-    // One default for both: agent-less (non-premium) it has its own sandbox and
+    // One default for both: agent-less (non-premium, in October) it has its own sandbox and
     // only the user-voice relay kept it out (60/60 vs ≤6/10); with the agent
     // (premium) relay 30/30 vs 3–9/10 for the rest (docs §23). relay_batch keeps
     // that voice, cuts turns by a third, and on the retest didn't send it to the
@@ -994,6 +1173,12 @@ describe("defaultFramingForModel", () => {
 
   it("gives Sonnet 5.5 relay, not its tone's relay_batch — it has Sonnet 5's sandbox (§26)", () => {
     for (const id of ["claude-sonnet-5.5", "claude-sonnet-5-5-20261001"]) {
+      expect(defaultFramingForModel(id)).toBe("relay");
+    }
+  });
+
+  it("gives claude-sonnet-5.6, the paid Claude_Sonnet like claude-sonnet-5.5, Sonnet 5.5's relay (§80)", () => {
+    for (const id of ["claude-sonnet-5.6", "claude-sonnet-5-6-20261222"]) {
       expect(defaultFramingForModel(id)).toBe("relay");
     }
   });
@@ -1288,6 +1473,28 @@ describe("Codex and Claude Code shells", () => {
     expect(findShellTool([directExec, shellCommand])?.function.name).toBe("shell_command");
   });
 
+  // Through /v1/responses every custom (freeform) tool has one `input` param, and Codex 0.173 puts
+  // every tool in a namespace.
+  const applyPatch = tool("apply_patch", { input: { type: "string" } }, "Use the `apply_patch` tool to edit files. This is a FREEFORM tool.");
+  it("doesn't take a freeform tool's one input param for a shell", () => {
+    expect(findShellTool([applyPatch, codeModeExec])?.function.name).toBe("functions__exec");
+    expect(findShellTool([applyPatch, tool("js_repl", { input: { type: "string" } }, "Run JavaScript")])).toBeUndefined();
+    expect(findShellTool([applyPatch, tool("run_shell", { input: { type: "string" } }, "Runs a command")])?.function.name).toBe("run_shell");
+    expect(findShellTool([tool("runner", { script: { type: "string" } }, "Runs a script")])?.function.name).toBe("runner");
+  });
+
+  it("knows a shell inside a namespace by its name and command param", () => {
+    const namespaced = tool("functions__exec_command", { cmd: { type: "string" }, workdir: { type: "string" } }, "Runs a command in a PTY");
+    expect(findShellTool([applyPatch, namespaced])?.function.name).toBe("functions__exec_command");
+    expect(findRecognizedShellTool([applyPatch, namespaced])?.function.name).toBe("functions__exec_command");
+    expect(findShellTool([tool("functions.shell_command", { command: { type: "string" } }, "Runs a shell command")])?.function.name).toBe("functions.shell_command");
+    // A plain shell still comes first, and a namespaced tool without a command param isn't one.
+    expect(findShellTool([namespaced, claudeBash])?.function.name).toBe("Bash");
+    expect(findShellTool([tool("mcp__tasks__run", { task: { type: "string" } }, "Runs a saved task")])).toBeUndefined();
+    const { calls } = parseFencedToolCalls("```bash\nls -la\n```", buildSpecMap([applyPatch, namespaced]));
+    expect(calls.map((c) => [c.function.name, JSON.parse(c.function.arguments)])).toEqual([["functions__exec_command", { cmd: "ls -la" }]]);
+  });
+
   it("wraps a ```bash body as a nested exec_command call for Code Mode", () => {
     const { calls } = parseFencedToolCalls("```bash\necho 'hi' && ls\n```", buildSpecMap([codeModeExec]));
     expect(calls).toHaveLength(1);
@@ -1422,5 +1629,474 @@ describe("the Windows PowerShell host note", () => {
   it("asks for full dotted .NET type names", () => {
     const note = hostPlatformNote({ type: "function", function: { name: "exec_command", description: "Runs a command.", parameters: { type: "object", properties: { cmd: { type: "string" } } } } }, "win32");
     expect(note).toContain("[System.Text.RegularExpressions.Regex]::Replace(...)");
+  });
+});
+
+describe("fencedCallNames: the word after the backticks of each call", () => {
+  const specs = buildSpecMap([bash]);
+  const names = (text: string) => fencedCallNames(text, specs);
+
+  it("gives one word for each call, as the model wrote it", () => {
+    expect(names("```sh\nls\n```\ntext\n```Bash\npwd\n```")).toEqual(["sh", "Bash"]);
+    expect(names("No call here.\n```python\nprint(1)\n```")).toEqual([]);
+    expect(parseFencedToolCalls("```sh\nls\n```\ntext\n```Bash\npwd\n```", specs).calls).toHaveLength(2);
+  });
+
+  it("gives one word for a call that the model wrote twice, the corrected copy's", () => {
+    const first = "cd /tmp/proj && for f in logs/*.txt; do mv \"$f\" \"${f%.txt}.log\"; done && ls logs; grep -n 'href\\|src' index.html";
+    const reply = "```bash\n" + first + "\n```\n\nOops, that pattern is wrong. Here is the same command, correctly formatted:\n\n```shell\n" + first.replace("href\\|src", "href") + "\n```";
+    expect(parseFencedToolCalls(reply, specs).calls).toHaveLength(1);
+    expect(names(reply)).toEqual(["shell"]);
+  });
+
+  it("gives the word of a call that native markup ends in place of its closing fence", () => {
+    expect(parseFencedToolCalls("```bash\nls\n</invoke>", specs).calls).toHaveLength(1);
+    expect(names("```bash\nls\n</invoke>")).toEqual(["bash"]);
+    // A call that never closed is no call, and has no word here.
+    expect(names("```bash\nls")).toEqual([]);
+  });
+});
+
+describe("unwrapToolTextBlocks (the synthetic reply tool's block, hyp §69 F192)", () => {
+  const reply: ToolDef = {
+    type: "function",
+    function: { name: "reply", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+  };
+  const specs = buildSpecMap([reply, bash]);
+  const unwrap = (text: string) => unwrapToolTextBlocks(text, specs, "reply");
+
+  it("replaces a block by its text and keeps the text around it", () => {
+    expect(unwrap("```reply\nHTTP 404 means Not Found.\n```")).toBe("HTTP 404 means Not Found.");
+    expect(unwrap("The build failed on the lint step.\n\n```reply\nShall I fix the lint errors?\n```"))
+      .toBe("The build failed on the lint step.\n\nShall I fix the lint errors?");
+    expect(unwrap("```reply\nHTTP 404 means Not Found.\n```\n\nThe server found no resource at that URL."))
+      .toBe("HTTP 404 means Not Found.\n\nThe server found no resource at that URL.");
+    expect(unwrap("```reply\nPart one.\n```\n\n```reply\nPart two.\n```")).toBe("Part one.\n\nPart two.");
+    const none = "No block here.\n```python\nprint(1)\n```";
+    expect(unwrap(none)).toBe(none);
+  });
+
+  it("ends a block at its last bare fence when blocks inside it open with a bare line", () => {
+    // `claude-sonnet`, Dec 2 2026: a ```python block, then the output in a block that opens with a bare line.
+    const answer = "Code:\n\n```python\nprint(1)\n```\n\nOutput:\n```\n1\n```\n\nDone.";
+    expect(unwrap("```reply\n" + answer + "\n```")).toBe(answer);
+    const sample = "Sample:\n\n```\n M a.py\n?? b.txt\n```\n\nTwo codes.";
+    expect(unwrap("```reply\n" + sample + "\n```")).toBe(sample);
+    const tree = "Layout:\n```\nsrc/\n```\nand:\n```\ndist/\n```\nThat is all.";
+    expect(unwrap("```reply\n" + tree + "\n```")).toBe(tree);
+  });
+
+  it("takes a block that never closed to the end of the text", () => {
+    expect(unwrap("```reply\nHTTP 404 means Not Found.")).toBe("HTTP 404 means Not Found.");
+    // `claude-sonnet`, Dec 2 2026: three ```bash blocks inside, and no closing fence.
+    const commands = "Create it:\n```bash\npython3 -m venv .venv\n```\n\nTip: name it .venv.";
+    expect(unwrap("```reply\n" + commands)).toBe(commands);
+    const sample = "Sample:\n```\nfoo\n```\nThat is all.";
+    expect(unwrap("```reply\n" + sample)).toBe(sample);
+    // A closer glued to the last line, as scanFences takes it.
+    expect(unwrap("```reply\nThe answer is 42.```")).toBe("The answer is 42.");
+  });
+
+  it("ends a block at the next reply opener", () => {
+    expect(unwrap("```reply\nA:\n```\nx\n```\nend A\n```\n\n```reply\nB:\n```\ny\n```\nend B\n```"))
+      .toBe("A:\n```\nx\n```\nend A\n\nB:\n```\ny\n```\nend B");
+    expect(unwrap("```reply\nA\n```reply\nB\n```")).toBe("A\nB");
+  });
+
+  it("leaves a call after the block as it is", () => {
+    expect(unwrap("```reply\nI'll list the files first.\n```\n\n```bash\nls -la\n```"))
+      .toBe("I'll list the files first.\n\n```bash\nls -la\n```");
+    expect(unwrap("```reply\nIt prints:\n```\nfoo\n```\nChecking it.\n```\n\n```bash\nls\n```"))
+      .toBe("It prints:\n```\nfoo\n```\nChecking it.\n\n```bash\nls\n```");
+    expect(unwrap("```reply\nI'll write the file.\n```\n```bash\ncat > a.txt <<'EOF'\nhello"))
+      .toBe("I'll write the file.\n```bash\ncat > a.txt <<'EOF'\nhello");
+    expect(unwrap("```bash\nls\n```\n```reply\nThe files are listed.\n```")).toBe("```bash\nls\n```\nThe files are listed.");
+  });
+
+  it("leaves a reply line inside another block as it is", () => {
+    const doc = "```markdown\nUse it like this:\n```reply\n<text>\n```\n```";
+    expect(unwrap(doc)).toBe(doc);
+    const heredoc = "```bash\ncat > README.md <<'EOF'\n```reply\n<text>\n```\nEOF\n```";
+    expect(unwrap(heredoc)).toBe(heredoc);
+  });
+
+  it("reads a block that never closed, then a tool block and one closing fence, as one block", () => {
+    // The closing fence is the tool block's: the ```reply block holds all of it.
+    expect(unwrap("```reply\nI'll list the files.\n```bash\nls -la\n```")).toBe("I'll list the files.\n```bash\nls -la\n```");
+  });
+
+  it("with keep false, leaves out a block that closed and keeps one that never closed as it was written", () => {
+    const outside = (text: string) => unwrapToolTextBlocks(text, specs, "reply", false);
+    expect(outside("```reply\nRun it like this:\n```bash\nls\n```\nThat is all.\n```")).toBe("");
+    expect(outside("Before.\n```reply\nThe answer.\n```\nAfter.")).toBe("Before.\nAfter.");
+    expect(outside("```reply\nPart one.\n```\n\n```reply\nPart two.\n```")).toBe("");
+    expect(outside("Sure: ```reply\nYes.\n```")).toBe("Sure:");
+    expect(outside("```reply\nI'll write the file.\n```\n```bash\ncat > a.txt <<'EOF'\nhello")).toBe("```bash\ncat > a.txt <<'EOF'\nhello");
+    // Never closed: its end is unknown, so it stays, opening line and all. The scanner reads a tool block in it as nested.
+    const open = "```reply\nCreate it:\n```bash\npython3 -m venv .venv";
+    expect(outside(open)).toBe(open);
+    const none = "No block here.\n```python\nprint(1)\n```";
+    expect(outside(none)).toBe(none);
+  });
+
+  it("with keep false, leaves the samples of a block that never closed out too (F193)", () => {
+    const outside = (text: string) => unwrapToolTextBlocks(text, specs, "reply", false);
+    // Two bare fences, so the block never closed: they hold a sample, and the scanner would end the block at the first of them.
+    expect(outside("```reply\nYou write:\n\n```\n```bash\necho hi\n```\n```\n\nThat is the source."))
+      .toBe("```reply\nYou write:\n\n\nThat is the source.");
+    // A tool block that stands in the block itself stays, nested for the scanner.
+    expect(outside("```reply\nSample:\n```\nfoo\n```\nThen:\n```bash\nls\n```")).toBe("```reply\nSample:\nThen:\n```bash\nls\n```");
+  });
+
+  it("takes the words after the name on the opening line as the block's first line", () => {
+    expect(unwrap("```reply HTTP 404 means Not Found.\nThe server found nothing at that URL.\n```"))
+      .toBe("HTTP 404 means Not Found.\nThe server found nothing at that URL.");
+    expect(unwrap("```reply Yes.\nSecond line.\n```")).toBe("Yes.\nSecond line.");
+    expect(unwrap("```reply HTTP 404 means Not Found.\nThe server found nothing at that URL."))
+      .toBe("HTTP 404 means Not Found.\nThe server found nothing at that URL.");
+    // For the parser, a block that never closed has those words on a line of their own: its opening line then reads as an opener.
+    expect(unwrapToolTextBlocks("```reply I'll list the files for you.\n```bash\nls -la\n```", specs, "reply", false))
+      .toBe("```reply\nI'll list the files for you.\n```bash\nls -la\n```");
+  });
+
+  it("counts a sample between bare fences that holds a tool block into the block", () => {
+    const outside = (text: string) => unwrapToolTextBlocks(text, specs, "reply", false);
+    // `claude-sonnet`, Dec 2 2026: the Markdown source of a code block. The sample's opening fence is followed by its first line directly.
+    const sample = "In Markdown you write it like this:\n\n```\n```bash\necho hi\n```\n```\n\nThat is the source.";
+    expect(unwrap("```reply\n" + sample + "\n```")).toBe(sample);
+    expect(outside("```reply\n" + sample + "\n```")).toBe("");
+    // `claude-opus-4.8`, the same day: bare fences of four backticks. One of them closes a block of three for the scanner.
+    const four = "The source:\n\n````\n```bash\necho hi\n```\n````\n\nDone.";
+    expect(unwrap("```reply\n" + four + "\n```")).toBe(four);
+    expect(outside("```reply\n" + four + "\n```")).toBe("");
+    // A ```markdown sample that holds a block opening with a bare fence, then a tool block after a blank line.
+    const readme = "A README:\n```markdown\n# T\n```\nout\n```\n\n```bash\nnpm test\n```\n```\nDone.";
+    expect(unwrap("```reply\n" + readme + "\n```")).toBe(readme);
+    expect(outside("```reply\n" + readme + "\n```")).toBe("");
+  });
+
+  it("ends a block that holds no block at its first bare fence when a blank line follows that fence", () => {
+    // A sentence, then a call, then text between bare fences: counted to its last bare fence, the block would hold the call.
+    const reply = "```reply\nI'll list the files.\n```\n\n```bash\nls\n```\nOutput:\n```\nfile1\n```";
+    expect(unwrap(reply)).toBe("I'll list the files.\n\n```bash\nls\n```\nOutput:\n```\nfile1\n```");
+    expect(unwrapToolTextBlocks(reply, specs, "reply", false)).toBe("\n```bash\nls\n```\nOutput:\n```\nfile1\n```");
+    // Not without the blank line: that is the form of a sample whose first line is a tool block's.
+    const tight = "```reply\nI'll list the files.\n```\n```bash\nls\n```\nOutput:\n```\nfile1\n```";
+    expect(unwrapToolTextBlocks(tight, specs, "reply", false)).toBe("");
+    // A block, a blank line, then text that holds a sample between bare fences, and the call (`claude-sonnet`,
+    // Dec 13). Counted to its last bare fence, the block would end at the sample's closing fence: its own
+    // closing fence and the sample's opening one would be a pair around the sentence between them, and the
+    // sample's lines would be text.
+    const after = "\nHere's what the output looks like:\n\n```\na3f9c12 Fix typo in README\n8e21b04 Add word frequency feature\n```\n\nNow let me run it in your project:\n\n```bash\ngit log --oneline -5\n```";
+    const live = "```reply\n`git log --oneline -5` prints the five most recent commits.\n```\n" + after;
+    expect(unwrap(live)).toBe("`git log --oneline -5` prints the five most recent commits.\n" + after);
+    expect(unwrapToolTextBlocks(live, specs, "reply", false)).toBe(after);
+    // The same for a block of another language, for a bare fence and for a tilde block after the blank line.
+    for (const next of ["```python\nprint(1)\n```\n\n```\n1\n```", "```\n1\n```\nDone.", "~~~\n```\n1\n```\n~~~\n\n```\n2\n```"]) {
+      expect(unwrap("```reply\nIt prints:\n```\n\n" + next)).toBe("It prints:\n\n" + next);
+      expect(unwrapToolTextBlocks("```reply\nIt prints:\n```\n\n" + next, specs, "reply", false)).toBe("\n" + next);
+    }
+    // A sample's opening fence is followed by the sample's first line: the block holds the sample.
+    const sample = "It prints:\n```\na3f9c12 Fix typo in README\n```\n\nThe first column is the commit's hash.";
+    expect(unwrap("```reply\n" + sample + "\n```")).toBe(sample);
+    expect(unwrapToolTextBlocks("```reply\n" + sample + "\n```", specs, "reply", false)).toBe("");
+    // A block that holds a block of its own is counted to its last bare fence, with a blank line after an earlier one too.
+    const holds = "The file:\n```json\n{}\n```\nIt prints:\n```\n1\n```\n\nDone.";
+    expect(unwrap("```reply\n" + holds + "\n```")).toBe(holds);
+  });
+
+  it("with keep false, returns each block that it left out and the offset where it was", () => {
+    const leftOut: LeftOutBlock[] = [];
+    const reply = "```bash\nls\n```\n\n```reply\nOops, here it is again:\n```\n\n```bash\nls -la\n```";
+    expect(unwrapToolTextBlocks(reply, specs, "reply", false, leftOut)).toBe("```bash\nls\n```\n\n\n```bash\nls -la\n```");
+    // The offset of the line that follows the block, the block as the model wrote it, and the text that it holds.
+    expect(leftOut).toEqual([{ at: "```bash\nls\n```\n\n".length, text: "```reply\nOops, here it is again:\n```", holds: "Oops, here it is again:" }]);
+    // Two blocks, in the order of the text. The offset of one at the end is the result's length.
+    const two: LeftOutBlock[] = [];
+    expect(unwrapToolTextBlocks("```reply\nOne.\n```\nBetween.\n```reply\nTwo.\n```", specs, "reply", false, two)).toBe("Between.");
+    expect(two).toEqual([
+      { at: 0, text: "```reply\nOne.\n```", holds: "One." },
+      { at: "Between.".length, text: "```reply\nTwo.\n```", holds: "Two.", last: true },
+    ]);
+    // The prose ahead of an opener on its line stays in the result, and is not in the block.
+    const mid: LeftOutBlock[] = [];
+    expect(unwrapToolTextBlocks("Sure: ```reply\nYes.\n```\nDone.", specs, "reply", false, mid)).toBe("Sure:\nDone.");
+    expect(mid).toEqual([{ at: "Sure:\n".length, text: "```reply\nYes.\n```", holds: "Yes." }]);
+    // Nothing for a block that never closed, which stays in the result, nor with keep true.
+    const none: LeftOutBlock[] = [];
+    unwrapToolTextBlocks("```reply\nCreate it:\n```bash\nls", specs, "reply", false, none);
+    unwrapToolTextBlocks("```reply\nYes.\n```", specs, "reply", true, none);
+    expect(none).toEqual([]);
+  });
+
+  it("reads a block that was left out between two copies of a call as the text between them (F193)", () => {
+    const first = "cd /tmp/proj && for f in logs/*.txt; do mv \"$f\" \"${f%.txt}.log\"; done && ls logs; grep -n 'href\\|src' index.html";
+    const second = first.replace("href\\|src", "href");
+    const said = "```reply\nOops, that pattern is wrong. Here is the same command, correctly formatted:\n```";
+    const reply = "```bash\n" + first + "\n```\n\n" + said + "\n\n```bash\n" + second + "\n```";
+    const leftOut: LeftOutBlock[] = [];
+    const outside = unwrapToolTextBlocks(reply, specs, "reply", false, leftOut);
+    const commands = (calls: Array<{ function: { arguments: string } }>) => calls.map((c) => JSON.parse(c.function.arguments).command);
+    // Without the block the text between the copies is empty: two calls, and the first one's span ends at its own fence.
+    expect(commands(parseFencedToolCalls(outside, specs).calls)).toEqual([first, second]);
+    expect(findFirstToolFence(outside, specs)!.end).toBeLessThan(outside.length);
+    // With it, the second copy replaces the first, and the call's span covers both.
+    expect(commands(parseFencedToolCalls(outside, specs, leftOut).calls)).toEqual([second]);
+    expect(findFirstToolFence(outside, specs, leftOut)).toEqual({ start: 0, end: outside.length });
+    // A block ahead of the first copy is not between them.
+    const ahead: LeftOutBlock[] = [];
+    const moved = unwrapToolTextBlocks(said + "\n\n```bash\n" + first + "\n```\n\n```bash\n" + second + "\n```", specs, "reply", false, ahead);
+    expect(ahead).toHaveLength(1);
+    expect(parseFencedToolCalls(moved, specs, ahead).calls).toHaveLength(2);
+  });
+
+  it("with keep false, gives the text that a left-out block holds as keep true writes it", () => {
+    const held = (text: string) => {
+      const leftOut: LeftOutBlock[] = [];
+      unwrapToolTextBlocks(text, specs, "reply", false, leftOut);
+      return leftOut.map((block) => block.holds);
+    };
+    // The words on the opening line are the block's first line, and a block's own indent is taken off its lines.
+    expect(held("```reply ## Plan\nCheck the files.\n```")).toEqual(["## Plan\nCheck the files."]);
+    expect(held("  ```reply\n  ## Plan\n  Check the files.\n  ```")).toEqual(["## Plan\nCheck the files."]);
+    // The code blocks inside a block are part of what it holds, fence lines and all.
+    const answer = "Run it:\n```bash\nnpm test\n```\nIt prints:\n```\nok\n```\nDone.";
+    expect(held("```reply\n" + answer + "\n```")).toEqual([answer]);
+    // The result with each block's text put back where the block was is the text that keep true gives, apart from
+    // line breaks at its two ends: ahead of the line that followed the block, or after the last line for a block
+    // that stood there.
+    const texts = [
+      "```reply\nOne.\n```\nBetween.\n```reply\nTwo.\n```",
+      "Sure: ```reply\nYes.\n```\nDone.",
+      "```reply\n" + answer + "\n```\n\n```bash\nls\n```",
+      "```bash\nls\n```\n\n```reply\nOne.\n```\n```reply\nTwo.\n```",
+      "A\n\n```reply\nB\n```",
+      "A\n```reply\nB\n```\n",
+      "```reply\nThe whole reply.\n```",
+    ];
+    for (const text of texts) {
+      const leftOut: LeftOutBlock[] = [];
+      const outside = unwrapToolTextBlocks(text, specs, "reply", false, leftOut);
+      let whole = "";
+      let cursor = 0;
+      for (const block of leftOut.filter((b) => !b.last)) {
+        whole += outside.slice(cursor, block.at) + block.holds + "\n";
+        cursor = block.at;
+      }
+      whole += outside.slice(cursor);
+      for (const block of leftOut.filter((b) => b.last)) whole += "\n" + block.holds;
+      const ends = /^\n+|\n+$/g;
+      expect(whole.replace(ends, "")).toBe(unwrap(text).replace(ends, ""));
+    }
+  });
+
+  it("gives the document guard the text around the calls with the left-out blocks' text in place (F193)", () => {
+    const around = (text: string) => {
+      const leftOut: LeftOutBlock[] = [];
+      const outside = unwrapToolTextBlocks(text, specs, "reply", false, leftOut);
+      return textAroundToolCalls(outside, specs, leftOut);
+    };
+    const two = "```bash\nls\n```\n\n```bash\ncat package.json\n```";
+    // A block ahead of the first call is in both texts, as the same reply written as prose has it.
+    expect(around("```reply\n## Plan\n\nCheck the files.\n```\n\n" + two)).toEqual({ before: "## Plan\n\nCheck the files.\n\n", outside: "## Plan\n\nCheck the files.\n\n\n\n" });
+    // A block between two calls, and one after the last, are beside the calls and not ahead of the first.
+    expect(around("Intro.\n```bash\nls\n```\n```reply\n## Usage\n```\n```bash\npwd\n```\n```reply\nDone.\n```"))
+      .toEqual({ before: "Intro.\n", outside: "Intro.\n\n## Usage\n\nDone." });
+    // A block between two copies of a restated call is inside that call, like prose between them.
+    const first = "cd /tmp/proj && for f in logs/*.txt; do mv \"$f\" \"${f%.txt}.log\"; done && ls logs; grep -n 'href\\|src' index.html";
+    const second = first.replace("href\\|src", "href");
+    const restated = "```bash\n" + first + "\n```\n\n```reply\nOops, that pattern is wrong. Here is the same command, correctly formatted:\n```\n\n```bash\n" + second + "\n```";
+    expect(around("```reply\nFirst the logs.\n```\n" + restated + "\n```reply\nThen the index.\n```\n```bash\nls\n```"))
+      .toEqual({ before: "First the logs.\n", outside: "First the logs.\n\nThen the index.\n" });
+    // A tool block inside a block is text there, and no call: the reply's one call is the one outside.
+    expect(around("```reply\nRun it:\n```bash\nnpm test\n```\n```\n```bash\nls\n```"))
+      .toEqual({ before: "Run it:\n```bash\nnpm test\n```\n", outside: "Run it:\n```bash\nnpm test\n```\n" });
+    // No fenced call: nothing to measure around.
+    expect(around("```reply\nJust an answer.\n```")).toBeNull();
+  });
+
+  it("reads an opener as scanFences does", () => {
+    expect(unwrap("```Reply\nYes.\n```")).toBe("Yes.");
+    expect(unwrap("~~~reply\nYes.\n~~~")).toBe("Yes.");
+    // A longer fence: the three-backtick lines inside it are its text.
+    expect(unwrap("````reply\nUse:\n```\nfoo\n```\n````")).toBe("Use:\n```\nfoo\n```");
+    expect(unwrap("Sure: ```reply\nYes.\n```")).toBe("Sure:\nYes.");
+    expect(unwrap("- Answer:\n  ```reply\n  Yes.\n  ```")).toBe("- Answer:\nYes.");
+    // A fence line whose text reads as prose opens nothing.
+    const prose = "```Here is the plan for you\n```reply\nYes.\n```";
+    expect(unwrap(prose)).toBe("```Here is the plan for you\nYes.");
+  });
+
+  it("skips a block of the other fence character that closes: the fences inside it are its text", () => {
+    const outside = (text: string) => unwrapToolTextBlocks(text, specs, "reply", false);
+    // Two bare backtick fences and a tool block in a tilde block after the reply block. Counted as the reply
+    // block's own, the two fences end it inside the tilde block, and the tool block after them stands outside.
+    const guide = "~~~\nInstall:\n\n```\nnpm install\n```\n\n```bash\nrm -rf dist\n```\n~~~";
+    expect(unwrap("```reply\nHere is the guide.\n```\n\n" + guide)).toBe("Here is the guide.\n\n" + guide);
+    expect(outside("```reply\nHere is the guide.\n```\n\n" + guide)).toBe("\n" + guide);
+    expect(parseFencedToolCalls(outside("```reply\nHere is the guide.\n```\n\n" + guide), specs).calls).toHaveLength(0);
+    // Inside the block too: a tilde block that shows one fence line leaves the block's own fence the only one.
+    expect(unwrap("```reply\nA fence line:\n~~~\n```\n~~~\nThat is all.\n```")).toBe("A fence line:\n~~~\n```\n~~~\nThat is all.");
+    // A block written with tildes holds its backtick blocks, and its own fence ends it.
+    expect(unwrap("~~~reply\nSample:\n```\nout\n```\nThen:\n```bash\nls\n```\nDone.\n~~~")).toBe("Sample:\n```\nout\n```\nThen:\n```bash\nls\n```\nDone.");
+    // A tilde block that never closes is not skipped: its lines are counted one by one, as text.
+    expect(unwrap("```reply\nUse tildes:\n~~~\nopen\n```")).toBe("Use tildes:\n~~~\nopen");
+  });
+
+  it("skips a <tool_response> element that closes: a fenced block in a result is no fence of the reply block", () => {
+    const outside = (text: string) => unwrapToolTextBlocks(text, specs, "reply", false);
+    const result = "<tool_response>\n# Title\n\n```\nnpm install\n```\n</tool_response>";
+    // The block holds a code block, so the rule for a sentence and a call doesn't end it: counted, the two fences
+    // of the result move its end past the call.
+    const session = "```reply\nI'll read it. Its sections:\n```text\nintro\n```\n```\n\n```bash\ncat README.md\n```\n" + result;
+    expect(outside(session)).toBe("\n```bash\ncat README.md\n```\n" + result);
+    expect(parseFencedToolCalls(outside(session), specs).calls.map((call) => JSON.parse(call.function.arguments).command)).toEqual(["cat README.md"]);
+    // An answer that quotes such a result is one block.
+    expect(unwrap("```reply\nA result:\n" + result + "\nDone.\n```")).toBe("A result:\n" + result + "\nDone.");
+    // A tag that is named in a sentence opens no element, and one that never closes is not skipped.
+    expect(unwrap("```reply\nThe <tool_response> tag holds it:\n```\nout\n</tool_response>\n```\nDone.\n```")).toBe("The <tool_response> tag holds it:\n```\nout\n</tool_response>\n```\nDone.");
+    expect(unwrap("```reply\nA result:\n<tool_response>\n```\nout\n```\nDone.\n```")).toBe("A result:\n<tool_response>\n```\nout\n```\nDone.");
+    // Nor is one whose closing tag stands after the next ```reply opener: the block's lines end at that opener.
+    // Skipped, the element takes the block's own fence and the call with it, and the block ends at the reply's last fence.
+    const two = "```reply\nA result starts with this line:\n<tool_response tool=\"bash\">\nI'll show one now.\n```\n\n```bash\ncat a.txt\n```\n\n```reply\nIt ends with </tool_response> on its own line.\n```";
+    expect(outside(two)).toBe("\n```bash\ncat a.txt\n```\n");
+    expect(unwrap(two)).toBe("A result starts with this line:\n<tool_response tool=\"bash\">\nI'll show one now.\n\n```bash\ncat a.txt\n```\n\nIt ends with </tool_response> on its own line.");
+    // A ```reply line that is no opener at the block's level leaves the element whole: a shorter fence, or one of the other character.
+    expect(unwrap("````reply\nA result:\n<tool_response>\n```reply\nx\n```\n</tool_response>\nDone.\n````")).toBe("A result:\n<tool_response>\n```reply\nx\n```\n</tool_response>\nDone.");
+    expect(unwrap("```reply\nA result:\n<tool_response>\n~~~reply\nx\n~~~\n</tool_response>\nDone.\n```")).toBe("A result:\n<tool_response>\n~~~reply\nx\n~~~\n</tool_response>\nDone.");
+  });
+
+  it("doesn't read an opener after prose on a line of the block: models show a fence that way", () => {
+    // `claude-opus-4.8`, Dec 2 2026, to E-REPLY's `md-codeblock` request ("How do I write a fenced code block in
+    // Markdown…"), shortened.
+    const answer = "You'd type this:\n\nLine 1:  ```bash\nLine 2:  echo \"Hello, world!\"\nLine 3:  ```\n\nThree backticks, then `bash`.";
+    expect(unwrap("```reply\n" + answer + "\n```")).toBe(answer);
+  });
+});
+
+describe("withToolTextOpenersAlone (the words on a ```reply opening line, hyp §69 F194)", () => {
+  const reply: ToolDef = {
+    type: "function",
+    function: { name: "reply", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+  };
+  const shown = buildSpecMap([reply, bash]);
+  const own = buildSpecMap([bash]);
+  const commands = (text: string) => parseFencedToolCalls(text, own).calls.map((call) => JSON.parse(call.function.arguments).command);
+
+  it("moves the words to a line of their own, so that the scanner reads the line as an opener", () => {
+    const text = "```reply I'll list the files for you.\n```\n```bash\nls\n```";
+    // As written, the opening line is prose and the block's closing fence opens a block that holds the call.
+    expect(commands(text)).toEqual([]);
+    const moved = withToolTextOpenersAlone(text, shown, "reply");
+    expect(moved).toBe("```reply\nI'll list the files for you.\n```\n```bash\nls\n```");
+    expect(commands(moved)).toEqual(["ls"]);
+    expect(withToolTextOpenersAlone("  ```Reply  Two words here\n  ```", shown, "reply")).toBe("  ```Reply\n  Two words here\n  ```");
+  });
+
+  it("leaves a text without such a line as it is", () => {
+    for (const text of ["```reply\nYes.\n```", "```bash ls -la\n```", "No fence here.", "```python title=x\nprint(1)\n```"]) {
+      expect(withToolTextOpenersAlone(text, shown, "reply")).toBe(text);
+    }
+  });
+});
+
+describe("unreadableToolFenceAt: where the block that unreadableToolFence names starts", () => {
+  it("gives the start of the block, or -1", () => {
+    const at = (text: string) => unreadableToolFenceAt(text, specs);
+    const open = "Let me look.\n```bash\nls -la";
+    expect(at(open)).toBe(open.indexOf("```bash"));
+    const edit = "First.\n\n```edit_file\npath: a.py\njust some text\n```\nThen:\n```bash\nls";
+    expect(at(edit)).toBe(edit.indexOf("```edit_file"));
+    const inside = "```python\nprint(1)\n```bash\nls";
+    expect(unreadableToolFence(inside, specs)?.reason).toBe("it was inside a ```python block that was never closed");
+    expect(at(inside)).toBe(inside.indexOf("```bash"));
+    expect(at("  ```bash ls -la```")).toBe(2);
+    expect(at("```bash\nls\n```")).toBe(-1);
+    expect(at("Nothing to run.")).toBe(-1);
+  });
+});
+
+describe("a tool whose only param is an array or object", () => {
+  // OpenWebUI's tool search exposes `call_tool` with one param, the `calls`
+  // array. As the body it reached OpenWebUI as a JSON string, which answered
+  // "call_tool requires a non-empty calls array" (live, Opus 5.5, 2026-12-21).
+  const callTool: ToolDef = {
+    type: "function",
+    function: {
+      name: "call_tool",
+      description: "Call tools found by search_tools",
+      parameters: {
+        type: "object",
+        properties: {
+          calls: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { tool_name: { type: "string" }, params: { type: "string" } },
+              required: ["tool_name", "params"],
+            },
+          },
+        },
+        required: ["calls"],
+      },
+    },
+  };
+  const setFilter: ToolDef = {
+    type: "function",
+    function: {
+      name: "set_filter",
+      parameters: { type: "object", properties: { filter: { type: "object" } }, required: ["filter"] },
+    },
+  };
+  const m = buildSpecMap([callTool, setFilter]);
+  const argsOf = (text: string) => {
+    const { calls } = parseFencedToolCalls(text, m);
+    return calls[0] ? JSON.parse(calls[0].function.arguments) : null;
+  };
+  const expected = [{ tool_name: "search_code", params: '{"query": "abacus"}' }];
+
+  it("keeps it out of the body, as a header", () => {
+    const s = deriveFencedSpec(callTool);
+    expect(s.bodyParam).toBeUndefined();
+    expect(s.headerParams).toEqual(["calls"]);
+  });
+
+  it("still makes a lone text param the body", () => {
+    expect(deriveFencedSpec(readFile).bodyParam).toBe("path");
+  });
+
+  it("reads `calls: [...]` as an array", () => {
+    const args = argsOf('```call_tool\ncalls: [{"tool_name": "search_code", "params": "{\\"query\\": \\"abacus\\"}"}]\n```');
+    expect(args).toEqual({ calls: expected });
+  });
+
+  it("reads a YAML block list under `calls:` as an array", () => {
+    const args = argsOf("```call_tool\ncalls:\n  - tool_name: search_code\n    params: '{\"query\": \"abacus\"}'\n```");
+    expect(args).toEqual({ calls: expected });
+  });
+
+  it("reads an inline JSON object for a lone object param", () => {
+    expect(argsOf('```set_filter\nfilter: {"project": "P29"}\n```')).toEqual({ filter: { project: "P29" } });
+  });
+});
+
+describe("FENCE_OPEN_MIDLINE backtracking (#199)", () => {
+  it("scans a long run of backticks after prose in linear time", () => {
+    const line = `a${"`".repeat(80_000)} a`;
+    const reply = `Text.\n${line}\nMore text.`;
+    const start = performance.now();
+    const parsed = parseFencedToolCalls(reply, specs);
+    const elapsedMs = performance.now() - start;
+
+    expect(parsed.calls).toEqual([]);
+    expect(elapsedMs).toBeLessThan(500);
+  });
+
+  it("still matches mid-line openers with 3 or more backticks", () => {
+    for (const fence of ["```", "````", "`````"]) {
+      const reply = `Running it: ${fence}bash\nls\n${fence}`;
+      const parsed = parseFencedToolCalls(reply, specs);
+      expect(parsed.calls.map((call) => JSON.parse(call.function.arguments).command)).toEqual(["ls"]);
+    }
   });
 });
