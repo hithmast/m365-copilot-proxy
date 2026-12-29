@@ -1,0 +1,35 @@
+[Unit]
+Description=m365-copilot-proxy - M365 Copilot OpenAI-compatible proxy
+Documentation=https://github.com/hithmast/m365-copilot-proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+Group=%i
+WorkingDirectory=/home/%i/m365-copilot-proxy
+ExecStart=/home/osiris/m365-copilot-proxy/packages/proxy/bin/m365-proxy.mjs 4143
+Restart=always
+RestartSec=5
+Environment=M365_ENABLE_INTERACTIVE_APPROVAL=1
+Environment=M365_HARNESS_PROMPT=lean
+Environment=M365_AVOID_THROTTLING=1
+Environment=M365_DEBUG=1
+Environment=M365_TRANSPORT=streamhub
+Environment=M365_NO_CODE_INTERPRETER=1
+Environment=M365_PROXY_PORT=4143
+
+# Security settings
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/%i/.config/opencode-m365 /home/osiris/m365-copilot-proxy/.config
+PrivateTmp=true
+NoNewPrivileges=true
+
+# Restart on failure
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Install]
+WantedBy=multi-user.target

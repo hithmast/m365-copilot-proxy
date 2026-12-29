@@ -4,10 +4,14 @@ import { SessionPool, handleChatCompletion } from "./handler.js";
 import { ImageGenerationRequest, handleImageGeneration } from "./images.js";
 import { checkAccess, corsHeaders, corsPolicy } from "./access.js";
 import { RequestBodyError, readRequestText } from "./request-body.js";
+import { MessagesRequest, handleMessages, countTokens, anthropicError, Safeguard, SafeguardResult } from "./messages.js";
+import { ResponsesRequest, handleResponses } from "./responses.js";
 
 export { SessionPool, handleChatCompletion } from "./handler.js";
 export { RequestBodyError, readRequestJson } from "./request-body.js";
 export { ImageGenerationRequest, handleImageGeneration, orientationForSize } from "./images.js";
+export { MessagesRequest, handleMessages, countTokens, anthropicError, Safeguard, SafeguardResult } from "./messages.js";
+export { ResponsesRequest, handleResponses } from "./responses.js";
 export { ChatCompletionRequest, ChatMessage, ToolCall, ToolDefinition } from "./schemas.js";
 export {
   isAgentHarnessUserAgent,
@@ -35,6 +39,20 @@ export {
 
 /** Static body for `GET /health`. */
 export const HEALTH_PAYLOAD = { status: "ok" } as const;
+
+/** Codex-style model list: `buildModelsPayload` data converted to `{ slug, ... }` entries
+ *  under a `models` key (Codex expects `slug`, not `id`). The `url`/`userAgent`/`anthropicVersion`
+ *  params are accepted for interface compatibility but the payload is the same for all clients. */
+export async function modelsPayloadFor(opts: { url: URL; userAgent: string | null; anthropicVersion: string | null }) {
+  const { data } = await buildModelsPayload();
+  return {
+    models: data.map((m) => ({
+      slug: m.id,
+      ...m,
+      id: undefined,
+    })),
+  };
+}
 
 // Window/output hints surfaced to harnesses on /v1/models so they can size
 // context packing and output expectations. These are ADVERTISED hints only — M365

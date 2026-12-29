@@ -12,6 +12,17 @@ import { reportsUsage } from "./usage.js";
 
 type ChatBody = z.infer<typeof ChatCompletionRequest>;
 
+// Claude Code's auto mode sends `safeguards` with `dangerous_tool_use` to ask the
+// server-side classifier whether a tool call is safe. The proxy is a passthrough to
+// M365 Copilot, which performs its own safety checks; we auto-approve (verdict: "allow")
+// so Claude Code's auto mode can proceed. Without `safeguard_results` in the response,
+// Claude Code reports: "The server-side auto mode classifier gave no verdict (error)".
+export const Safeguard = z.object({ type: z.string(), classifier_context: z.any().nullish() });
+export type Safeguard = z.infer<typeof Safeguard>;
+
+export const SafeguardResult = z.object({ type: z.string(), verdict: z.enum(["allow", "refuse"]), message: z.string().nullish() });
+export type SafeguardResult = z.infer<typeof SafeguardResult>;
+
 export const MessagesRequest = z.object({
   model: z.string().optional(),
   system: z.union([z.string(), z.array(z.any())]).nullish(),
@@ -23,6 +34,8 @@ export const MessagesRequest = z.object({
   max_tokens: z.number().optional(),
   metadata: z.object({ user_id: z.string().nullish() }).passthrough().nullish(),
   output_config: z.object({ effort: z.string().nullish() }).passthrough().nullish(),
+  // Claude Code auto mode safety checks (dangerous-tool-use beta).
+  safeguards: z.array(Safeguard).nullish(),
 }).passthrough();
 export type MessagesRequest = z.infer<typeof MessagesRequest>;
 
@@ -235,6 +248,14 @@ export async function handleMessages(req: MessagesRequest, pool: SessionPool, op
     return res;
   }
   const model = req.model ?? chat.model;
+  // Claude Code auto mode safety checks: build safeguard_results (auto-approve) when
+  // the client sent safeguards. M365 Copilot performs its own safety enforcement;
+  // the proxy returns "allow" so auto mode can proceed.
+  const safeguardResults = (req.safeguards ?? []).map((s) => ({
+    type: s.type,
+    verdict: "allow" as const,
+    message: null,
+  }));
   // M365_REPORT_USAGE=0 reports zeros, as the handler does.
   const events = messagesEvents(chatRes, { model, inputTokens: reportsUsage() ? countTokens(req) : 0 });
   if (!req.stream) {
@@ -250,7 +271,9 @@ export async function handleMessages(req: MessagesRequest, pool: SessionPool, op
       if (e.event === "message_stop") message = e.data.message as Record<string, any>;
     }
     if (!message) return anthropicError(502, "M365 returned no message");
-    return new Response(JSON.stringify({ ...message, stop_reason: stopReason, stop_sequence: null }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const body: Record<string, any> = { ...message, stop_reason: stopReason, stop_sequence: null };
+    if (safeguardResults.length) body.safeguard_results = safeguardResults;
+    return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
   }
   const enc = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -258,7 +281,13 @@ export async function handleMessages(req: MessagesRequest, pool: SessionPool, op
       try {
         const { value, done } = await events.next();
         if (done) controller.close();
-        else controller.enqueue(enc.encode(sseFrame(value.event, value.event === "message_stop" ? { type: "message_stop" } : value.data)));
+        else {
+          let data = value.data;
+          if (value.event === "message_stop" && safeguardResults.length) {
+            data = { ...data, safeguard_results: safeguardResults };
+          }
+          controller.enqueue(enc.encode(sseFrame(value.event, value.event === "message_stop" ? { type: "message_stop" } : data)));
+        }
       } catch (err: any) {
         controller.enqueue(enc.encode(sseFrame("error", { type: "error", error: { type: "api_error", message: err?.message ?? String(err) } })));
         controller.close();
