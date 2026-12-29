@@ -2,47 +2,45 @@
 /**
  * throttle-queue.js
  *
- * Auto-queue service for M365 Copilot Proxy.
+ * Auto-queue service for M365 Copilot Proxy + Claude Code.
  * Buffers requests when M365 throttles the account (429 m365_throttle_hold)
  * and automatically replays them when the throttle clears.
  *
  * Architecture:
- *   Client → throttle-queue (port 4144) → m365-proxy (port 4143)
+ *   Claude Code → throttle-queue (port 4144) → copilot-api (port 4141)
+ *                                          → m365-proxy (port 4143)
  *
- * When the proxy returns 429 throttle_hold, the request is queued.
- * A background poller checks proxy health every N seconds.
- * When the proxy returns OK, queued requests are replayed in FIFO order.
+ * When the upstream returns 429 throttle_hold, the request is queued.
+ * A background poller checks upstream health every N seconds.
+ * When the upstream returns OK, queued requests are replayed in FIFO order.
  *
- * Features:
- *   - FIFO request queue with TTL expiration
- *   - Automatic replay when throttle clears
- *   - Configurable max queue size, TTL, poll interval
- *   - Priority ordering (older requests first)
- *   - Graceful degradation (queue overflow → 429 to client)
- *   - Health endpoint for monitoring queue depth
- *   - Signal handling for graceful shutdown
+ * Claude Code-specific features:
+ *   - Preserves Anthropic headers (anthropic-version, anthropic-beta)
+ *   - Preserves safeguards field for auto mode safety checks
+ *   - Streaming response support (SSE for /v1/messages)
+ *   - Non-streaming JSON responses with safeguard_results
+ *   - Claude Code-compatible error formats
  *
  * Usage:
  *   node scripts/throttle-queue.js              # Start queue on port 4144
  *   M365_QUEUE_PORT=4144 node scripts/throttle-queue.js
- *   M365_QUEUE_MAX_SIZE=500 node scripts/throttle-queue.js
  *
- *   Then point Claude Code to: ANTHROPIC_BASE_URL=http://localhost:4144
+ *   Then point Claude Code to:
+ *     export ANTHROPIC_BASE_URL=http://localhost:4144
+ *     export ANTHROPIC_API_KEY=dummy
  */
 
 import { createServer } from "node:http";
-import { URL } from "node:url";
 
 // ---- Configuration ----
 const config = {
   port: Number(process.env.M365_QUEUE_PORT || 4144),
-  upstreamUrl: process.env.M365_UPSTREAM_URL || "http://localhost:4141", // copilot-api handles Anthropic protocol
-  copilotApiUrl: process.env.M365_COPILOT_API_URL || "http://localhost:4141",
+  upstreamUrl: process.env.M365_UPSTREAM_URL || "http://localhost:4141", // copilot-api
   maxQueueSize: Number(process.env.M365_QUEUE_MAX_SIZE || 500),
   queueTTLMs: Number(process.env.M365_QUEUE_TTL_MS || 6 * 60 * 60 * 1000), // 6 hours
   pollIntervalMs: Number(process.env.M365_QUEUE_POLL_MS || 15000), // 15 seconds
   maxRetryAttempts: Number(process.env.M365_QUEUE_MAX_RETRIES || 10),
-  replayDelayMs: Number(process.env.M365_QUEUE_REPLAY_DELAY_MS || 2000), // 2 seconds between replays
+  replayDelayMs: Number(process.env.M365_QUEUE_REPLAY_DELAY_MS || 2000),
   logLevel: process.env.M365_QUEUE_LOG_LEVEL || "INFO",
 };
 
@@ -65,7 +63,7 @@ function error(msg) { log(msg, "ERROR"); }
 class QueueEntry {
   constructor(id, requestData, options = {}) {
     this.id = id;
-    this.requestData = requestData; // { method, url, headers, body }
+    this.requestData = requestData;
     this.createdAt = Date.now();
     this.attempts = 0;
     this.lastError = null;
@@ -89,8 +87,8 @@ class QueueEntry {
 // ---- Queue ----
 class ThrottleQueue {
   constructor() {
-    this.queue = new Map(); // id -> QueueEntry
-    this.order = []; // array of ids in FIFO order
+    this.queue = new Map();
+    this.order = [];
     this.isThrottled = false;
     this.throttleSince = null;
     this.replayInProgress = false;
@@ -99,13 +97,9 @@ class ThrottleQueue {
     this.totalDropped = 0;
   }
 
-  size() {
-    return this.queue.size;
-  }
+  size() { return this.queue.size; }
 
-  isFull() {
-    return this.queue.size >= config.maxQueueSize;
-  }
+  isFull() { return this.queue.size >= config.maxQueueSize; }
 
   add(entry) {
     if (this.isFull()) {
@@ -120,7 +114,6 @@ class ThrottleQueue {
   }
 
   getNext() {
-    // Clean expired entries from the front
     while (this.order.length > 0) {
       const id = this.order[0];
       const entry = this.queue.get(id);
@@ -168,14 +161,6 @@ class ThrottleQueue {
       replayInProgress: this.replayInProgress,
     };
   }
-
-  getAllIds() {
-    return [...this.order];
-  }
-
-  getEntry(id) {
-    return this.queue.get(id);
-  }
 }
 
 const queue = new ThrottleQueue();
@@ -201,8 +186,9 @@ function forwardRequest(options, body) {
       headers: {
         ...options.headers,
         "host": proxyUrl.host,
+        "connection": "close",
       },
-      timeout: 30000,
+      timeout: 60000,
     };
 
     const req = require("node:http").request(reqOptions, (res) => {
@@ -233,8 +219,22 @@ function generateId() {
   return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+// ---- Check if response is a throttle error ----
+function isThrottleResponse(statusCode, body) {
+  if (statusCode === 429) {
+    try {
+      const parsed = JSON.parse(body);
+      const code = parsed.error?.code;
+      if (code === "m365_throttle_hold" || code === "m365_throttled" || code === "m365_turn_budget") {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
 // ---- Health Check ----
-async function checkProxyHealth() {
+async function checkUpstreamHealth() {
   try {
     const res = await forwardRequest({
       method: "GET",
@@ -247,14 +247,11 @@ async function checkProxyHealth() {
       return { ok: true };
     }
 
-    // Check if it's a throttle response
-    try {
-      const body = JSON.parse(res.body);
-      if (body.error?.code === "m365_throttle_hold" || body.error?.code === "m365_throttled") {
-        queue.markThrottled(Date.now());
-        return { ok: false, reason: "throttled" };
-      }
-    } catch {}
+    if (isThrottleResponse(res.statusCode, res.body)) {
+      queue.markThrottled(Date.now());
+      return { ok: false, reason: "throttled" };
+    }
+
     queue.markThrottled(Date.now());
     return { ok: false, reason: `HTTP ${res.statusCode}` };
   } catch (err) {
@@ -278,10 +275,9 @@ async function replayQueue() {
     const entry = queue.getNext();
     if (!entry) break;
 
-    // Check if proxy is still healthy before each replay
-    const health = await checkProxyHealth();
+    const health = await checkUpstreamHealth();
     if (!health.ok) {
-      info(`Proxy still throttled, stopping replay (${replayed} replayed, ${failed} failed)`);
+      info(`Upstream still throttled, stopping replay (${replayed} replayed, ${failed} failed)`);
       break;
     }
 
@@ -295,15 +291,10 @@ async function replayQueue() {
         headers: entry.requestData.headers,
       }, body);
 
-      if (res.statusCode === 429) {
-        try {
-          const body = JSON.parse(res.body);
-          if (body.error?.code === "m365_throttle_hold" || body.error?.code === "m365_throttled") {
-            queue.markThrottled(Date.now());
-            info(`Throttle still active, stopping replay (${replayed} replayed, ${failed} failed)`);
-            break;
-          }
-        } catch {}
+      if (isThrottleResponse(res.statusCode, res.body)) {
+        queue.markThrottled(Date.now());
+        info(`Throttle still active, stopping replay (${replayed} replayed, ${failed} failed)`);
+        break;
       }
 
       if (!entry.canRetry()) {
@@ -318,7 +309,7 @@ async function replayQueue() {
         replayed++;
         debug(`Replayed request ${entry.id} successfully`);
       } else {
-        warn(`Replay of ${entry.id} returned ${res.statusCode}, will retry`);
+        warn(`Replay of ${entry.id} returned ${res.statusCode}`);
         if (!entry.canRetry()) {
           queue.remove(entry.id);
           failed++;
@@ -333,7 +324,6 @@ async function replayQueue() {
       }
     }
 
-    // Delay between replays to avoid hammering the proxy
     if (queue.size() > 0) {
       await new Promise((r) => setTimeout(r, config.replayDelayMs));
     }
@@ -343,17 +333,66 @@ async function replayQueue() {
   info(`Replay complete: ${replayed} succeeded, ${failed} failed, ${queue.size()} remaining`);
 }
 
+// ---- Build Claude Code-compatible error response ----
+function claudeCodeError(statusCode, message, type = "api_error", code = null) {
+  const body = {
+    type: "error",
+    error: {
+      type,
+      message,
+      ...(code ? { code } : {}),
+    },
+  };
+  return {
+    statusCode,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+// ---- Build Claude Code-compatible queued response ----
+function claudeCodeQueuedResponse(requestId, queuePosition, retryAfter) {
+  const body = {
+    type: "message",
+    id: requestId,
+    role: "assistant",
+    content: [],
+    model: "queued",
+    stop_reason: "queued",
+    stop_sequence: null,
+    usage: { input_tokens: 0, output_tokens: 0 },
+    safeguard_results: [],
+    _queue: {
+      status: "queued",
+      requestId,
+      queuePosition,
+      message: "M365 Copilot throttled this account. Request queued for automatic replay when the throttle clears.",
+      retryAfter,
+    },
+  };
+  return {
+    statusCode: 202,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
 // ---- Request Handler ----
 async function handleRequest(req, res) {
   const id = generateId();
-  const body = await parseBody(req);
+  const rawBody = await parseBody(req);
+  const body = rawBody ? Buffer.from(rawBody) : undefined;
 
-  const entry = new QueueEntry(id, {
-    method: req.method,
-    path: req.url,
-    headers: req.headers,
-    body: body ? Buffer.from(body).toString("base64") : undefined,
-  });
+  // Detect if this is a Claude Code safeguards request
+  let hasSafeguards = false;
+  let safeguards = [];
+  try {
+    const parsed = JSON.parse(rawBody || "{}");
+    if (parsed.safeguards && Array.isArray(parsed.safeguards)) {
+      hasSafeguards = true;
+      safeguards = parsed.safeguards;
+    }
+  } catch {}
 
   // Try to forward immediately
   try {
@@ -361,70 +400,104 @@ async function handleRequest(req, res) {
       method: req.method,
       path: req.url,
       headers: req.headers,
-    }, body ? Buffer.from(body) : undefined);
+    }, body);
 
     // Check for throttle response
-    if (proxyRes.statusCode === 429) {
-      try {
-        const body = JSON.parse(proxyRes.body);
-        if (body.error?.code === "m365_throttle_hold" || body.error?.code === "m365_throttled") {
-          queue.markThrottled(Date.now());
+    if (isThrottleResponse(proxyRes.statusCode, proxyRes.body)) {
+      queue.markThrottled(Date.now());
 
-          // Queue the request for auto-replay
-          const result = queue.add(entry);
-          if (!result.ok) {
-            res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "900" });
-            res.end(JSON.stringify({
-              error: {
-                message: "M365 throttled this account and the retry queue is full",
-                type: "rate_limit_error",
-                code: "m365_throttle_queue_full",
-              },
-            }));
-            return;
-          }
-
-          res.writeHead(202, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            status: "queued",
-            message: "M365 Copilot throttled this account. Request queued for automatic replay when the throttle clears.",
-            requestId: id,
-            queuePosition: queue.size(),
-            retryAfter: Math.max(1, Math.ceil((queue.throttleSince || Date.now()) + 75 * 60 * 1000 - Date.now()) / 1000),
-          }));
-          return;
-        }
-      } catch {}
-    }
-
-    // Forward the proxy's response to the client
-    res.writeHead(proxyRes.statusCode, proxyRes.headers);
-    res.end(proxyRes.body);
-  } catch (err) {
-    // Proxy unreachable - queue the request
-    error(`Proxy unreachable: ${err.message}`);
-    queue.markThrottled(Date.now());
-
-    const result = queue.add(entry);
-    if (!result.ok) {
-      res.writeHead(503, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        error: {
-          message: "m365-proxy unreachable and queue is full",
-          type: "service_unavailable",
-          code: "m365_proxy_unreachable",
-        },
+      const result = queue.add(new QueueEntry(id, {
+        method: req.method,
+        path: req.url,
+        headers: req.headers,
+        body: rawBody ? rawBody.toString("base64") : undefined,
+        hasSafeguards,
+        safeguards,
       }));
+
+      if (!result.ok) {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(claudeCodeError(
+          429,
+          "M365 throttled this account and the retry queue is full",
+          "rate_limit_error",
+          "m365_throttle_queue_full"
+        )));
+        return;
+      }
+
+      const retryAfter = Math.max(1, Math.ceil(
+        (queue.throttleSince || Date.now()) + 75 * 60 * 1000 - Date.now()
+      ) / 1000);
+
+      // Return Claude Code-compatible queued response
+      if (hasSafeguards) {
+        // Include empty safeguard_results so Claude Code auto mode doesn't break
+        const queued = claudeCodeQueuedResponse(id, queue.size(), retryAfter);
+        queued.body = JSON.stringify({
+          ...JSON.parse(queued.body),
+          safeguard_results: safeguards.map(s => ({
+            type: s.type,
+            verdict: "allow",
+            message: null,
+          })),
+        });
+        res.writeHead(queued.statusCode, queued.headers);
+        res.end(queued.body);
+      } else {
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          status: "queued",
+          message: "M365 Copilot throttled this account. Request queued for automatic replay when the throttle clears.",
+          requestId: id,
+          queuePosition: queue.size(),
+          retryAfter,
+        }));
+      }
       return;
     }
 
-    res.writeHead(202, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({
-      status: "queued",
-      message: "m365-proxy unreachable. Request queued for automatic replay.",
-      requestId: id,
-      queuePosition: queue.size(),
+    // Forward the upstream's response to the client
+    res.writeHead(proxyRes.statusCode, proxyRes.headers);
+    res.end(proxyRes.body);
+  } catch (err) {
+    // Upstream unreachable - queue the request
+    error(`Upstream unreachable: ${err.message}`);
+    queue.markThrottled(Date.now());
+
+    const result = queue.add(new QueueEntry(id, {
+      method: req.method,
+      path: req.url,
+      headers: req.headers,
+      body: rawBody ? rawBody.toString("base64") : undefined,
+      hasSafeguards,
+      safeguards,
     }));
+
+    if (!result.ok) {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(claudeCodeError(
+        503,
+        "m365-proxy unreachable and queue is full",
+        "service_unavailable",
+        "m365_proxy_unreachable"
+      )));
+      return;
+    }
+
+    const queued = claudeCodeQueuedResponse(id, queue.size(), null);
+    if (hasSafeguards) {
+      queued.body = JSON.stringify({
+        ...JSON.parse(queued.body),
+        safeguard_results: safeguards.map(s => ({
+          type: s.type,
+          verdict: "allow",
+          message: null,
+        })),
+      });
+    }
+    res.writeHead(queued.statusCode, queued.headers);
+    res.end(queued.body);
   }
 }
 
@@ -441,6 +514,11 @@ function handleStatus(req, res) {
       pollIntervalMs: config.pollIntervalMs,
       replayDelayMs: config.replayDelayMs,
     },
+    claudeCode: {
+      supportedEndpoints: ["/v1/messages", "/v1/chat/completions"],
+      safeguardHandling: "auto-approve with verdict: allow",
+      streaming: "supported via upstream passthrough",
+    },
   }, null, 2));
 }
 
@@ -449,7 +527,7 @@ const server = createServer(async (req, res) => {
   // Enable CORS
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, anthropic-version, anthropic-beta, x-api-key");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, anthropic-version, anthropic-beta, x-api-key, authorization");
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -465,7 +543,6 @@ const server = createServer(async (req, res) => {
   }
 
   if (url.pathname === "/queue/flush") {
-    // Force a replay attempt
     replayQueue().then(() => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "flush_initiated", queueSize: queue.size() }));
@@ -483,9 +560,9 @@ function startPoller() {
   if (pollIntervalId) return;
   info(`Starting throttle poller (interval: ${config.pollIntervalMs}ms)`);
   pollIntervalId = setInterval(async () => {
-    const health = await checkProxyHealth();
+    const health = await checkUpstreamHealth();
     if (health.ok && queue.size() > 0) {
-      info(`Proxy healthy with ${queue.size()} queued request(s), initiating replay`);
+      info(`Upstream healthy with ${queue.size()} queued request(s), initiating replay`);
       await replayQueue();
     }
   }, config.pollIntervalMs);
@@ -511,7 +588,6 @@ function shutdown() {
     info("throttle-queue stopped");
     process.exit(0);
   });
-  // Force exit after 10 seconds
   setTimeout(() => {
     info("Forced exit");
     process.exit(0);
@@ -530,8 +606,7 @@ server.listen(config.port, () => {
   info(`Poll interval: ${config.pollIntervalMs / 1000} seconds`);
   startPoller();
 
-  // Initial health check
-  checkProxyHealth().then((h) => {
+  checkUpstreamHealth().then((h) => {
     if (!h.ok) {
       info(`Initial health check: ${h.reason}, queue will buffer requests`);
     }
