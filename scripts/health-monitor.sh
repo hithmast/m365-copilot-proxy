@@ -43,6 +43,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # Load configuration from environment with defaults
 PROXY_URL="${M365_PROXY_URL:-http://127.0.0.1:4143}"
 COPILOT_API_URL="${COPILOT_API_URL:-http://127.0.0.1:4141}"
+QUEUE_URL="${M365_QUEUE_URL:-http://127.0.0.1:4144}"
 PROXY_CMD="${M365_PROXY_CMD:-m365-proxy 4143}"
 COPILOT_API_CMD="${COPILOT_API_CMD:-/home/osiris/.npm/_npx/f938ad9b3827e216/node_modules/.bin/copilot-api start --port 4141}"
 SYNC_SCRIPT="${PROJECT_DIR}/scripts/sync-models.js"
@@ -228,6 +229,42 @@ check_security_monitor_path() {
   fi
 }
 
+check_throttle_queue() {
+  log "INFO" "Checking throttle-queue status..."
+  local queue_url="${M365_QUEUE_URL:-http://localhost:4144}"
+
+  if ! validate_url "$queue_url"; then
+    log "WARN" "  throttle-queue: not configured (no M365_QUEUE_URL), skipping"
+    return 0
+  fi
+
+  local code
+  code=$(check_url "$queue_url/queue/status" "$CHECK_TIMEOUT")
+
+  if [[ "$code" == "200" ]]; then
+    local response
+    response=$(curl -s --max-time "$CHECK_TIMEOUT" "$queue_url/queue/status" 2>/dev/null) || true
+    local queue_size
+    queue_size=$(echo "$response" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('queue',{}).get('queueSize','?'))" 2>/dev/null || echo "?")
+    local is_throttled
+    is_throttled=$(echo "$response" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('queue',{}).get('isThrottled','?'))" 2>/dev/null || echo "?")
+    local total_queued
+    total_queued=$(echo "$response" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('queue',{}).get('totalQueued','?'))" 2>/dev/null || echo "?")
+    local total_replayed
+    total_replayed=$(echo "$response" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('queue',{}).get('totalReplayed','?'))" 2>/dev/null || echo "?")
+
+    if [[ "$is_throttled" == "True" ]]; then
+      log "WARN" "  throttle-queue: RUNNING (account throttled, queue_size=$queue_size, queued=$total_queued, replayed=$total_replayed)"
+    else
+      log "INFO" "  throttle-queue: RUNNING (queue_size=$queue_size, queued=$total_queued, replayed=$total_replayed)"
+    fi
+    return 0
+  else
+    log "WARN" "  throttle-queue: UNREACHABLE (HTTP $code)"
+    return 1
+  fi
+}
+
 check_soc_clients() {
   log "INFO" "Checking SOC client configurations..."
 
@@ -386,6 +423,7 @@ run_checks() {
   local safety_ok=false
   local security_ok=false
   local soc_ok=true
+  local queue_ok=true
   local heal_needed=false
 
   echo "" | tee -a "$LOG_FILE"
@@ -413,6 +451,9 @@ run_checks() {
 
   # Check SOC clients
   check_soc_clients || soc_ok=false
+
+  # Check throttle-queue
+  check_throttle_queue || queue_ok=false
 
   # Auto-heal
   if $heal_needed; then
@@ -444,11 +485,12 @@ run_checks() {
   log "INFO" "  safety check:     $([ "$safety_ok" = true ] && echo "OK" || echo "FAILED")"
   log "INFO" "  security monitor: $([ "$security_ok" = true ] && echo "OK" || echo "FAILED")"
   log "INFO" "  SOC clients:      $([ "$soc_ok" = true ] && echo "OK" || echo "FAILED")"
+  log "INFO" "  throttle-queue:   $([ "$queue_ok" = true ] && echo "OK" || echo "FAILED")"
   log "INFO" "  Proxy restarts:   ${RESTART_COUNT["proxy"]}"
   log "INFO" "  copilot restarts: ${RESTART_COUNT["copilot-api"]}"
   log "INFO" "=============================================="
 
-  if ! $proxy_ok || ! $copilot_ok || ! $safety_ok || ! $security_ok || ! $soc_ok; then
+  if ! $proxy_ok || ! $copilot_ok || ! $safety_ok || ! $security_ok || ! $soc_ok || ! $queue_ok; then
     log "WARN" "  Some components are unhealthy"
     return 1
   fi
@@ -536,14 +578,18 @@ case "$MODE" in
   soc-check|--soc-check)
     check_soc_clients
     ;;
+  queue-check|--queue-check)
+    check_throttle_queue
+    ;;
   *)
-    echo "Usage: $0 {check|watch|test|sync|validate|soc-check}"
-    echo "  check      - Run health check once + auto-heal"
-    echo "  watch      - Watch mode (loop every ${WATCH_INTERVAL}s)"
-    echo "  test       - Full end-to-end test"
-    echo "  sync       - Sync model mappings from proxy"
-    echo "  validate   - Validate configuration only"
-    echo "  soc-check  - Check SOC client configurations"
+    echo "Usage: $0 {check|watch|test|sync|validate|soc-check|queue-check}"
+    echo "  check        - Run health check once + auto-heal"
+    echo "  watch        - Watch mode (loop every ${WATCH_INTERVAL}s)"
+    echo "  test         - Full end-to-end test"
+    echo "  sync         - Sync model mappings from proxy"
+    echo "  validate     - Validate configuration only"
+    echo "  soc-check    - Check SOC client configurations"
+    echo "  queue-check  - Check throttle-queue status"
     exit 1
     ;;
 esac
