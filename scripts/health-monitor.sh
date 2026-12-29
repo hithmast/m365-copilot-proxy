@@ -1,30 +1,21 @@
 #!/usr/bin/env bash
 # =============================================================================
-# health-monitor.sh
-#
-# Health monitor with auto-heal for the m365-copilot-proxy + copilot-api chain.
-#
-# =============================================================================
-# health-monitor.sh
-#
-# Health monitor with auto-heal for the m365-copilot-proxy + copilot-api chain
-# with SOC (Security Operations Center) integration.
+# health-monitor.sh - Health monitor with auto-heal for m365-copilot-proxy
 #
 # Checks:
 #   1. m365-proxy (port 4143) responds to /v1/models
 #   2. copilot-api (port 4141) responds to /v1/models
 #   3. Claude Code auto mode safety check path works (dangerous-tool-use beta)
 #   4. Security monitor path (claudeAutoModel) works
-#   5. Model mappings are valid and up-to-date
-#   6. SOC client configurations are valid
-#   7. SOC provider and tool configurations are valid
+#   5. SOC client health checks
+#   6. Model mappings are valid and up-to-date
 #
 # Auto-heal actions:
 #   - Restart m365-proxy if unresponsive
 #   - Restart copilot-api if unresponsive
 #   - Re-sync model mappings if proxy model list changed
 #   - Alert on persistent failures
-#   - Check SOC client health and report issues
+#   - Check SOC client health
 #
 # Features:
 #   - Signal handling (SIGINT/SIGTERM) with graceful shutdown
@@ -40,7 +31,7 @@
 #   ./scripts/health-monitor.sh watch          # Watch mode (loop every Ns)
 #   ./scripts/health-monitor.sh test           # Full end-to-end test
 #   ./scripts/health-monitor.sh sync           # Sync model mappings from proxy
-#   ./scripts/health-monitor.sh soc-check      # SOC client health check
+#   ./scripts/health-monitor.sh soc-check      # SOC client health check only
 # =============================================================================
 
 set -uo pipefail
@@ -59,6 +50,8 @@ LOG_FILE="${HEALTH_LOG_FILE:-/tmp/m365-health.log}"
 WATCH_INTERVAL="${HEALTH_WATCH_INTERVAL:-30}"
 MAX_RESTARTS="${HEALTH_MAX_RESTARTS:-5}"
 CHECK_TIMEOUT="${HEALTH_CHECK_TIMEOUT:-10}"
+SOC_DIR="${SOC_DIR:-${PROJECT_DIR}/.soc}"
+CLIENTS_DIR="${SOC_DIR}/clients"
 
 # Global state
 declare -A RESTART_COUNT
@@ -74,13 +67,13 @@ log() {
   local ts
   ts=$(date '+%Y-%m-%d %H:%M:%S')
   local stream
-  if [[ "$level" == "ERROR" || "$level" == "WARN" ]]; then
+  if [[ "$level" == "ERROR" || "$level" == "WARN" || "$level" == "CRITICAL" ]]; then
     stream=">&2"
   else
     stream=">&1"
   fi
   echo "[$ts] [$level] $msg" | tee -a "$LOG_FILE" >&1
-  if [[ "$level" == "ERROR" || "$level" == "WARN" ]]; then
+  if [[ "$level" == "ERROR" || "$level" == "WARN" || "$level" == "CRITICAL" ]]; then
     echo "[$ts] [$level] $msg" >&2
   fi
 }
@@ -92,7 +85,6 @@ shutdown() {
   # Kill tracked child processes
   for pid in "${CHILD_PIDS[@]}"; do
     if kill -0 "$pid" 2>/dev/null; then
-      log "INFO" "Killing child process $pid"
       kill "$pid" 2>/dev/null || true
     fi
   done
@@ -104,7 +96,6 @@ trap shutdown SIGINT SIGTERM
 # ---- URL validation ----
 validate_url() {
   local url="$1"
-  # Basic URL validation
   if [[ ! "$url" =~ ^https?:// ]]; then
     log "ERROR" "Invalid URL: $url (must start with http:// or https://)"
     return 1
@@ -237,6 +228,49 @@ check_security_monitor_path() {
   fi
 }
 
+check_soc_clients() {
+  log "INFO" "Checking SOC client configurations..."
+
+  local clients_dir="${SOC_DIR}/clients"
+
+  if [[ ! -d "$clients_dir" ]]; then
+    log "INFO" "  SOC clients directory not found, skipping SOC checks"
+    return 0
+  fi
+
+  local client_count=0
+  local client_issues=0
+
+  for client_file in "$clients_dir"/*.json; do
+    [[ -f "$client_file" ]] || continue
+    client_count=$((client_count + 1))
+
+    local client_name
+    client_name=$(basename "$client_file" .json)
+
+    # Validate client config
+    if ! python3 -c "import json; json.load(open('$client_file'))" 2>/dev/null; then
+      log "WARN" "  Client $client_name: invalid JSON config"
+      client_issues=$((client_issues + 1))
+      continue
+    fi
+
+    local provider_count tool_count
+    provider_count=$(python3 -c "import json; d=json.load(open('$client_file')); print(len(d.get('providers',[])))" 2>/dev/null || echo "0")
+    tool_count=$(python3 -c "import json; d=json.load(open('$client_file')); print(len(d.get('tools',[])))" 2>/dev/null || echo "0")
+
+    log "INFO" "  Client $client_name: $provider_count provider(s), $tool_count tool(s)"
+  done
+
+  if [[ $client_issues -gt 0 ]]; then
+    log "WARN" "  $client_issues client(s) have configuration issues"
+    return 1
+  fi
+
+  log "INFO" "  SOC clients: $client_count client(s) configured, all valid"
+  return 0
+}
+
 # ---- Restart with exponential backoff ----
 restart_proxy() {
   if [[ ${RESTART_COUNT["proxy"]} -ge $MAX_RESTARTS ]]; then
@@ -313,8 +347,6 @@ resync_models() {
   local exit_code=${PIPESTATUS[0]}
   if [[ $exit_code -eq 0 ]]; then
     log "INFO" "  Model sync completed"
-    # Restart copilot-api to pick up new config
-    restart_copilot_api
     return 0
   else
     log "ERROR" "  Model sync failed (exit code $exit_code)"
@@ -380,7 +412,7 @@ run_checks() {
   fi
 
   # Check SOC clients
-  check_soc_clients || soc_check_failed=true
+  check_soc_clients || soc_ok=false
 
   # Auto-heal
   if $heal_needed; then
@@ -501,13 +533,17 @@ case "$MODE" in
   validate|--validate|-v)
     validate_config
     ;;
+  soc-check|--soc-check)
+    check_soc_clients
+    ;;
   *)
-    echo "Usage: $0 {check|watch|test|sync|validate}"
-    echo "  check   - Run health check once + auto-heal"
-    echo "  watch   - Watch mode (loop every ${WATCH_INTERVAL}s)"
-    echo "  test    - Full end-to-end test"
-    echo "  sync    - Sync model mappings from proxy"
-    echo "  validate- Validate configuration only"
+    echo "Usage: $0 {check|watch|test|sync|validate|soc-check}"
+    echo "  check      - Run health check once + auto-heal"
+    echo "  watch      - Watch mode (loop every ${WATCH_INTERVAL}s)"
+    echo "  test       - Full end-to-end test"
+    echo "  sync       - Sync model mappings from proxy"
+    echo "  validate   - Validate configuration only"
+    echo "  soc-check  - Check SOC client configurations"
     exit 1
     ;;
 esac

@@ -209,28 +209,30 @@ async function collectEvidence(frameworkId, clientId, startDate, endDate) {
 
   // Collect from audit logs
   const auditFiles = await listAuditFiles(clientId, startDate, endDate);
-  for (const file of auditFiles) {
-    try {
-      const content = await readJsonFile(file);
-      if (content && content.events) {
-        for (const event of content.events) {
-          if (isRelevantToFramework(frameworkId, event)) {
-            evidence.push({
-              id: createHash("sha256").update(`${event.timestamp}-${event.type}-${event.source}`).digest("hex").slice(0, 12),
-              type: event.type,
-              category: categorizeEvent(frameworkId, event),
-              description: event.description,
-              source: event.source || "system",
-              timestamp: event.timestamp,
-              clientId: clientId || "system",
-              compliant: evaluateCompliance(frameworkId, event),
-              evidence: content,
-            });
+  try {
+    for (const file of auditFiles) {
+      try {
+        const content = await readJsonFile(file);
+        if (content && content.events) {
+          for (const event of content.events) {
+            if (isRelevantToFramework(frameworkId, event)) {
+              evidence.push({
+                id: createHash("sha256").update(`${event.timestamp}-${event.type}-${event.source}`).digest("hex").slice(0, 12),
+                type: event.type,
+                category: categorizeEvent(frameworkId, event),
+                description: event.description,
+                source: event.source || "system",
+                timestamp: event.timestamp,
+                clientId: clientId || "system",
+                compliant: evaluateCompliance(frameworkId, event),
+                evidence: content,
+              });
+            }
           }
         }
       } catch {}
-    } catch {}
-  }
+    }
+  } catch {}
 
   // Collect from proxy logs
   const proxyEvidence = collectProxyEvidence(frameworkId, clientId, startDate, endDate);

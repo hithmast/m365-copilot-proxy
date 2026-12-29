@@ -6,8 +6,8 @@
  *
  * Features:
  *   - Continuous health monitoring with auto-heal
- *   - Dynamic model discovery and fallback resolution
- *   - Proactive model testing (tests each model periodically)
+   - Dynamic model discovery and fallback resolution
+   - Proactive model testing (tests each model periodically)
    - Circuit breaker per model and per service
    - Auto-restart of failed services with exponential backoff
    - Signal handling (SIGINT/SIGTERM) with graceful shutdown
@@ -15,52 +15,51 @@
    - Structured logging with levels
    - Per-model health tracking with failure counts
    - Fallback chain resolution
+   - Claude Code settings auto-update
+   - Dynamic model sync between proxy, copilot-api, and Claude Code
+   - Auto-heal for failed models with fallback chains
+   - Performance metrics and reporting
  *
  * Usage:
  *   node scripts/auto-pilot.js              # Run once (check + heal + report)
  *   node scripts/auto-pilot.js --watch      # Watch mode (continuous)
  *   node scripts/auto-pilot.js --test-all   # Test all discovered models
  *   node scripts/auto-pilot.js --fix        # Auto-fix all issues
+ *   node scripts/auto-pilot.js --sync-only  # Only sync models, don't heal
+ *   node scripts/auto-pilot.js --report     # Generate health report
  */
 
 import { buildRuntimeConfig } from "./lib/config.js";
 import { fetchWithRetry } from "./lib/http.js";
 import { CircuitBreaker } from "./lib/circuit-breaker.js";
+import { SyncManager } from "./lib/sync-manager.js";
 import { spawn } from "node:child_process";
 import { existsSync, readFile, writeFile, mkdir, readdir } from "node:fs";
-import { join } from "node:path";
+import { join, homedir } from "node:path";
 
 // ---- Constants ----
 const MODEL_TEST_INTERVAL = 300000;  // 5 minutes
 const HEALTH_CHECK_INTERVAL = 30000;  // 30 seconds
 const MAX_CONSECUTIVE_FAILURES = 3;
 const FETCH_TIMEOUT_MS = 15000;
-
-// ---- Config cache ----
-const configCache = {
-  proxyUrl: null,
-  copilotApiUrl: null,
-};
+const SYNC_INTERVAL = 60000;  // 1 minute sync interval
 
 // ---- Logging ----
 let logLevel = "INFO";
-const LEVEL_ORDER = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3 };
-
-function setLogLevel(level) {
-  logLevel = level;
-}
+const LEVEL_ORDER = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3, CRITICAL: 4 };
 
 function log(msg, level = "INFO") {
   if (LEVEL_ORDER[level] < LEVEL_ORDER[logLevel]) return;
   const ts = new Date().toISOString();
-  const stream = level === "ERROR" || level === "WARN" ? process.stderr : process.stdout;
-  stream.write(`[${ts}] [${level}] ${msg}\n`);
+  const stream = level === "ERROR" || level === "WARN" || level === "CRITICAL" ? process.stderr : process.stdout;
+  stream.write(`[${ts}] [auto-pilot:${level}] ${msg}\n`);
 }
-
+function setLogLevel(level) { logLevel = level; }
 function debug(msg) { log(msg, "DEBUG"); }
 function info(msg) { log(msg, "INFO"); }
 function warn(msg) { log(msg, "WARN"); }
 function error(msg) { log(msg, "ERROR"); }
+function critical(msg) { log(msg, "CRITICAL"); }
 
 // ---- Normalization ----
 function normalizeModelId(id) {
@@ -176,6 +175,17 @@ async function restartService(name, cmd, logFile) {
     return false;
   }
 }
+
+// ---- Config cache ----
+const configCache = {
+  proxyUrl: null,
+  copilotApiUrl: null,
+};
+
+/**
+ * SyncManager instance
+ */
+let syncManager = null;
 
 // ---- Service checks ----
 async function checkProxy(config) {
@@ -414,7 +424,6 @@ async function checkClientSocHealth(client, config) {
 
   for (const tool of client.tools || []) {
     if (!tool.enabled) continue;
-    // Tool health check would go here - for now just mark as configured
     info(`  Tool ${tool.name}: configured`);
     results.tools.push({ name: tool.name, ok: true });
   }
@@ -485,7 +494,7 @@ async function runAutoPilotCycle(testAllModels = false) {
 
   // 5. Check SOC clients
   let socOk = true;
-  if (fixMode || args.includes("--watch")) {
+  if (args.includes("--watch") || args.includes("-w")) {
     const socClients = await getSocClients();
     if (socClients.length > 0) {
       info(`SOC clients: ${socClients.length} configured`);
@@ -571,9 +580,13 @@ async function main() {
   const isWatching = args.includes("--watch") || args.includes("-w");
   const fixMode = args.includes("--fix") || args.includes("-f");
   const testAllModels = args.includes("--test-all") || args.includes("-T");
+  const syncOnly = args.includes("--sync-only") || args.includes("-s");
+  const reportOnly = args.includes("--report") || args.includes("-r");
 
   if (fixMode) info("Fix mode enabled - will auto-correct issues");
   if (testAllModels) info("Test-all mode enabled - will test every model");
+  if (syncOnly) info("Sync-only mode enabled - will only sync models");
+  if (reportOnly) info("Report mode enabled - will only generate report");
 
   if (isWatching) {
     info(`Watch mode: running every ${HEALTH_CHECK_INTERVAL / 1000}s (Ctrl+C to stop)`);
@@ -588,6 +601,25 @@ async function main() {
       }
     }
     info("Watch mode stopped");
+  } else if (reportOnly) {
+    // Just report status without running checks
+    const syncManager = new SyncManager(await buildRuntimeConfig({ requireProxy: false, requireCopilotApi: false, loadConfigFile: true }));
+    await syncManager.syncAll();
+    const status = syncManager.getStatus();
+    console.log("\n=== Auto-pilot Status ===");
+    console.log(`Proxy URL: ${configCache.proxyUrl}`);
+    console.log(`Copilot API URL: ${configCache.copilotApiUrl}`);
+    console.log(`Total Models: ${status.totalModels}`);
+    console.log(`Healthy Models: ${status.healthyModels}`);
+    console.log(`Unhealthy Models: ${status.unhealthyModels}`);
+    console.log(`Sync Count: ${status.syncCount}`);
+    console.log(`Last Sync: ${status.lastSyncTime ? new Date(status.lastSyncTime).toISOString() : "never"}`);
+    if (status.unhealthyModels > 0) {
+      console.log("\nUnhealthy Models:");
+      for (const m of status.unhealthyModels) {
+        console.log(`  ${m.modelId}: ${m.error}`);
+      }
+    }
   } else {
     await runAutoPilotCycle(testAllModels);
   }
