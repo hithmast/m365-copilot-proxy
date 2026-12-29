@@ -1,0 +1,19 @@
+{
+  "id": "ransomware-incident",
+  "name": "Ransomware Incident Response",
+  "description": "Full lifecycle response to ransomware attacks with immediate containment and eradication.",
+  "stages": [
+    { "stage": "detect", "tools": ["edr-alerts", "file-system-monitor", "network-traffic"], "timeout": 60000 },
+    { "stage": "triage", "tools": ["ransomware-id", "impact-assessment"], "timeout": 120000 },
+    { "stage": "investigate", "tools": ["mcp-server", "log-analyzer", "memory-forensics"], "timeout": 600000 },
+    { "stage": "contain", "tools": ["network-isolation", "host-isolation", "credential-lockout"], "timeout": 60000 },
+    { "stage": "eradicate", "tools": ["ransomware-removal", "full-system-reimage"], "timeout": 900000 },
+    { "stage": "recover", "tools": ["backup-restore", "integrity-verification"], "timeout": 1800000 },
+    { "stage": "report", "tools": ["compliance-reporter", "incident-documentation", "insurance-claim"], "timeout": 300000 }
+  ],
+  "fanoutConfig": {
+    "maxParallelAgents": 6,
+    "subagentDepth": 3
+  },
+  "createdAt": "2026-12-29T13:00:00Z"
+}

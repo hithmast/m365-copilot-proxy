@@ -1,0 +1,70 @@
+{
+  "id": "acme-corp",
+  "name": "Acme Corp",
+  "tier": "premium",
+  "industry": "finance",
+  "compliance": ["SOC2", "PCI-DSS", "GDPR"],
+  "timezone": "America/New_York",
+  "providers": [
+    {
+      "name": "m365-copilot-proxy",
+      "enabled": true,
+      "baseUrl": "http://localhost:4143",
+      "config": {
+        "baseUrl": "http://localhost:4143",
+        "model": "claude-sonnet-5",
+        "throttleAware": true
+      }
+    },
+    {
+      "name": "copilot-api",
+      "enabled": true,
+      "baseUrl": "http://localhost:4141",
+      "config": {
+        "baseUrl": "http://localhost:4141",
+        "claudeAutoModel": "m365/claude-sonnet-5",
+        "claudeSafeguardsModel": "m365/claude-sonnet-5"
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "soc-mcp-server",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-mcp-server.js", "--client", "acme-corp"],
+      "capabilities": ["incident-response", "threat-hunting", "compliance-reporting", "fanout-analysis"]
+    },
+    {
+      "name": "soc-incident-responder",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-incident-responder.js", "--client", "acme-corp"],
+      "capabilities": ["triage", "containment", "eradication", "recovery"]
+    },
+    {
+      "name": "soc-compliance-reporter",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-compliance-reporter.js", "--client", "acme-corp"],
+      "capabilities": ["soc2-report", "pci-dss-report", "gdpr-report", "hipaa-report"]
+    }
+  ],
+  "mcpServers": [
+    {
+      "name": "soc-mcp-acme",
+      "transport": "stdio",
+      "command": "node",
+      "args": ["scripts/soc-mcp-server.js", "--client", "acme-corp"],
+      "enabled": true
+    }
+  ],
+  "fanoutConfig": {
+    "maxParallelAgents": 5,
+    "subagentDepth": 3,
+    "timeoutPerStage": 300000,
+    "retryAttempts": 3
+  },
+  "createdAt": "2026-12-29T13:00:00Z",
+  "updatedAt": "2026-12-29T13:00:00Z"
+}

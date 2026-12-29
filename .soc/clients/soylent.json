@@ -1,0 +1,70 @@
+{
+  "id": "soylent",
+  "name": "Soylent Industries",
+  "tier": "standard",
+  "industry": "manufacturing",
+  "compliance": ["ISO27001", "PCI-DSS"],
+  "timezone": "Europe/London",
+  "providers": [
+    {
+      "name": "m365-copilot-proxy",
+      "enabled": true,
+      "baseUrl": "http://localhost:4143",
+      "config": {
+        "baseUrl": "http://localhost:4143",
+        "model": "claude-sonnet-5",
+        "throttleAware": true
+      }
+    },
+    {
+      "name": "copilot-api",
+      "enabled": true,
+      "baseUrl": "http://localhost:4141",
+      "config": {
+        "baseUrl": "http://localhost:4141",
+        "claudeAutoModel": "m365/claude-sonnet-5",
+        "claudeSafeguardsModel": "m365/claude-sonnet-5"
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "soc-mcp-server",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-mcp-server.js", "--client", "soylent"],
+      "capabilities": ["incident-response", "threat-hunting", "compliance-reporting", "fanout-analysis"]
+    },
+    {
+      "name": "soc-incident-responder",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-incident-responder.js", "--client", "soylent"],
+      "capabilities": ["triage", "containment", "eradication", "recovery"]
+    },
+    {
+      "name": "soc-compliance-reporter",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-compliance-reporter.js", "--client", "soylent"],
+      "capabilities": ["iso27001-report", "pci-dss-report"]
+    }
+  ],
+  "mcpServers": [
+    {
+      "name": "soc-mcp-soylent",
+      "transport": "stdio",
+      "command": "node",
+      "args": ["scripts/soc-mcp-server.js", "--client", "soylent"],
+      "enabled": true
+    }
+  ],
+  "fanoutConfig": {
+    "maxParallelAgents": 3,
+    "subagentDepth": 2,
+    "timeoutPerStage": 300000,
+    "retryAttempts": 2
+  },
+  "createdAt": "2026-12-29T13:00:00Z",
+  "updatedAt": "2026-12-29T13:00:00Z"
+}

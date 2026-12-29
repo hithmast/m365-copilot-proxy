@@ -1,0 +1,19 @@
+{
+  "id": "phishing-incident",
+  "name": "Phishing Incident Response",
+  "description": "Full lifecycle response to phishing attacks: detect, triage, investigate, contain, eradicate, recover, report.",
+  "stages": [
+    { "stage": "detect", "tools": ["email-logs", "proxy-logs", "endpoint-telemetry"], "timeout": 300000 },
+    { "stage": "triage", "tools": ["threat-intel", "sandbox-analysis"], "timeout": 180000 },
+    { "stage": "investigate", "tools": ["mcp-server", "log-analyzer"], "timeout": 600000 },
+    { "stage": "contain", "tools": ["email-quarantine", "endpoint-isolation"], "timeout": 120000 },
+    { "stage": "eradicate", "tools": ["malware-removal", "credential-reset"], "timeout": 300000 },
+    { "stage": "recover", "tools": ["restore-from-backup", "user-training"], "timeout": 600000 },
+    { "stage": "report", "tools": ["compliance-reporter", "incident-documentation"], "timeout": 180000 }
+  ],
+  "fanoutConfig": {
+    "maxParallelAgents": 4,
+    "subagentDepth": 2
+  },
+  "createdAt": "2026-12-29T13:00:00Z"
+}

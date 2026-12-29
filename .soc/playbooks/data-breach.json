@@ -1,0 +1,19 @@
+{
+  "id": "data-breach",
+  "name": "Data Breach Response",
+  "description": "Full lifecycle response to data breaches with compliance reporting for SOC2, ISO27001, GDPR, PCI-DSS.",
+  "stages": [
+    { "stage": "detect", "tools": ["dlp-alerts", "database-logs", "access-logs"], "timeout": 300000 },
+    { "stage": "triage", "tools": ["data-classification", "exposure-assessment"], "timeout": 240000 },
+    { "stage": "investigate", "tools": ["mcp-server", "log-analyzer", "user-activity-monitor"], "timeout": 900000 },
+    { "stage": "contain", "tools": ["access-revocation", "data-encryption", "account-suspension"], "timeout": 180000 },
+    { "stage": "eradicate", "tools": ["vulnerability-patching", "credential-rotation", "api-key-rotation"], "timeout": 600000 },
+    { "stage": "recover", "tools": ["data-restoration", "monitoring-enhancement"], "timeout": 900000 },
+    { "stage": "report", "tools": ["compliance-reporter", "regulatory-notification", "customer-communication"], "timeout": 600000 }
+  ],
+  "fanoutConfig": {
+    "maxParallelAgents": 5,
+    "subagentDepth": 3
+  },
+  "createdAt": "2026-12-29T13:00:00Z"
+}

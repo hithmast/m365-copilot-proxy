@@ -1,0 +1,70 @@
+{
+  "id": "globex",
+  "name": "Globex Corporation",
+  "tier": "standard",
+  "industry": "technology",
+  "compliance": ["ISO27001", "SOC2", "HIPAA"],
+  "timezone": "America/Chicago",
+  "providers": [
+    {
+      "name": "m365-copilot-proxy",
+      "enabled": true,
+      "baseUrl": "http://localhost:4143",
+      "config": {
+        "baseUrl": "http://localhost:4143",
+        "model": "claude-sonnet-4.6",
+        "throttleAware": true
+      }
+    },
+    {
+      "name": "copilot-api",
+      "enabled": true,
+      "baseUrl": "http://localhost:4141",
+      "config": {
+        "baseUrl": "http://localhost:4141",
+        "claudeAutoModel": "m365/claude-sonnet-4.6",
+        "claudeSafeguardsModel": "m365/claude-sonnet-4.6"
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "soc-mcp-server",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-mcp-server.js", "--client", "globex"],
+      "capabilities": ["incident-response", "threat-hunting", "compliance-reporting", "fanout-analysis"]
+    },
+    {
+      "name": "soc-incident-responder",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-incident-responder.js", "--client", "globex"],
+      "capabilities": ["triage", "containment", "eradication", "recovery"]
+    },
+    {
+      "name": "soc-compliance-reporter",
+      "enabled": true,
+      "command": "node",
+      "args": ["scripts/soc-compliance-reporter.js", "--client", "globex"],
+      "capabilities": ["iso27001-report", "soc2-report", "hipaa-report"]
+    }
+  ],
+  "mcpServers": [
+    {
+      "name": "soc-mcp-globex",
+      "transport": "stdio",
+      "command": "node",
+      "args": ["scripts/soc-mcp-server.js", "--client", "globex"],
+      "enabled": true
+    }
+  ],
+  "fanoutConfig": {
+    "maxParallelAgents": 3,
+    "subagentDepth": 2,
+    "timeoutPerStage": 300000,
+    "retryAttempts": 2
+  },
+  "createdAt": "2026-12-29T13:00:00Z",
+  "updatedAt": "2026-12-29T13:00:00Z"
+}
